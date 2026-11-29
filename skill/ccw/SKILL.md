@@ -2,9 +2,9 @@
 name: ccw
 description: >-
   Delegate brainstorming, code review, or implementation work to Claude Code (Opus, Sonnet, Haiku)
-  through the local `ccw` CLI bridge on the user's Claude subscription (no API billing). Use when
-  the user asks to brainstorm, debate, review, or get a second opinion with Claude / Opus, or to
-  hand implementation work to Claude / Sonnet / Haiku as a worker. Covers `ccw run/resume/status/result/stop`,
+  through the local `ccw` CLI bridge on the user's Claude subscription (no API billing). Activate
+  ONLY when the user explicitly asks to use `ccw` or Claude (`Opus`, `Sonnet`, `Haiku`); leave
+  Antigravity's normal execution flow untouched otherwise. Covers `ccw run/resume/status/result/stop`,
   Antigravity background execution (`BypassSandbox: true`, `WaitMsBeforeAsync: 500`), and the
   brainstorming and worker-contract workflows.
 ---
@@ -22,6 +22,18 @@ namespace using the user's local `claude.ai` OAuth subscription. Never run `ANTH
 | `-m sonnet` | heavier implementation worker | effort `medium`, mode `work` |
 
 Override with `-e low|medium|high|xhigh|max` and `--mode chat|work`. Custom model IDs/aliases are also accepted.
+
+## When to call `ccw`
+
+Use `ccw` only when the user explicitly requests `ccw` or Claude (`Opus`/`Sonnet`/`Haiku`):
+
+- **Delegate to `ccw` (default `haiku`, `effort=high`; use `-e xhigh` for harder coding tasks)**:
+  - Plan/contract-driven code implementation, multi-file edits (3+ files), or substantial new code/refactoring
+  - Iterative write-test-fix loops and parallel independent tasks
+  - Follow-up fixes on an existing `ccw` session (`ccw resume`, reusing its prompt cache)
+- **Skip spinning up a new `ccw` session (leave to Antigravity's normal execution flow)**:
+  - Small isolated edits (1-2 files, under ~30-50 lines), trivial config/typo tweaks, and post-worker verification (`git diff`, running acceptance tests) — avoids the ~20k-token cold start per fresh `claude -p` session
+- **`-m opus`**: use only when the user explicitly asks to brainstorm, debate, or review with Opus.
 
 ## Commands
 
