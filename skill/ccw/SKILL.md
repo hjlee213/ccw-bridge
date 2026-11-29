@@ -27,12 +27,8 @@ Override with `-e low|medium|high|xhigh|max` and `--mode chat|work`. Custom mode
 
 Use `ccw` only when the user explicitly requests `ccw` or Claude (`Opus`/`Sonnet`/`Haiku`):
 
-- **Delegate to `ccw` (default `haiku`, `effort=high`; use `-e xhigh` for harder coding tasks)**:
-  - Plan/contract-driven code implementation, multi-file edits (3+ files), or substantial new code/refactoring
-  - Iterative write-test-fix loops and parallel independent tasks
-  - Follow-up fixes on an existing `ccw` session (`ccw resume`, reusing its prompt cache)
-- **Skip spinning up a new `ccw` session (leave to Antigravity's normal execution flow)**:
-  - Small isolated edits (1-2 files, under ~30-50 lines), trivial config/typo tweaks, and post-worker verification (`git diff`, running acceptance tests) — avoids the ~20k-token cold start per fresh `claude -p` session
+- **Delegate to `ccw` (default `haiku`, `effort=high`; use `-e xhigh` for harder coding tasks)** when the coding or write-test-fix iteration volume clearly outweighs a fresh session's ~20k-token cold start and handoff overhead (e.g., plan/contract implementation, substantial code generation or refactoring, iterative test-fix loops, parallel independent tasks, or follow-up fixes on an existing warm `ccw` session via `ccw resume`).
+- **Skip spinning up a new `ccw` session (leave to Antigravity's normal execution flow)** when handing off context and verifying a new worker would cost more than handling the step directly in the normal flow (e.g., quick edits already in context, or post-worker `git diff` and test verification).
 - **`-m opus`**: use only when the user explicitly asks to brainstorm, debate, or review with Opus.
 
 ## Commands
