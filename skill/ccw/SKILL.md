@@ -12,8 +12,9 @@ description: >-
 # ccw: Claude Code (Opus / Sonnet / Haiku) as delegated sessions
 
 `ccw` (`~/.local/bin/ccw`) starts a headless `claude -p` session inside a bubblewrap (`bwrap`)
-namespace using the user's local `claude.ai` OAuth subscription. Never run `ANTHROPIC_API_KEY`,
-`--bare`, or `--dangerously-skip-permissions` / `bypassPermissions` with `ccw`.
+namespace on Linux PCs (or direct subprocess fallback on Termux / `--no-bwrap`) using the user's
+local `claude.ai` OAuth subscription. Never run `ANTHROPIC_API_KEY`, `--bare`, or
+`--dangerously-skip-permissions` / `bypassPermissions` with `ccw`.
 
 | Model | Role | Defaults |
 |---|---|---|

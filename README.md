@@ -30,12 +30,21 @@ Antigravity session (orchestrator)
 
 ## Isolation and safety
 
-Each `ccw` turn runs `claude -p` inside a bubblewrap (`bwrap`) namespace:
+On Linux PCs, each `ccw` turn runs `claude -p` inside a bubblewrap (`bwrap`) namespace:
 
 - `~/.ssh` is masked with an empty `tmpfs` (if `~/.ssh` exists).
 - `--unshare-pid --proc /proc --die-with-parent`: the session cannot inspect host processes, and
   exiting or running `ccw stop <id>` tears down the PID namespace along with every background command
   the worker started.
+
+On Termux (where `bwrap` / unprivileged user namespaces are unavailable) or when `--no-bwrap` /
+`CCW_NO_BWRAP=1` is passed, `ccw` falls back to direct subprocess execution (`isolation=direct`):
+process-group termination (`ccw stop <id>`) and `PR_SET_PDEATHSIG` still clean up child processes,
+but PID namespace isolation and `~/.ssh` masking are not available. On non-Termux Linux, `bwrap`
+remains required unless `--no-bwrap` / `CCW_NO_BWRAP=1` is explicitly set.
+
+In both modes:
+
 - Environment variables scrubbed: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`,
   `SSH_AUTH_SOCK`, `DBUS_SESSION_BUS_ADDRESS`, `ANTIGRAVITY_*`, `GEMINI_*`, `GOOGLE_*`.
 - `--strict-mcp-config` is enabled by default (disable with `--no-strict-mcp`) so remote/user MCP
@@ -73,19 +82,33 @@ converted automatically.
 Claude reads `CLAUDE.md` and `AGENTS.md`, not `GEMINI.md`. If a project has only `GEMINI.md`, `ccw`
 prepends a note instructing Claude to read it first.
 
-## Install (Linux)
+## Install
+
+### Linux PC (x86_64 / aarch64)
 
 Requirements: Claude Code CLI (`claude` logged in with `claude auth login`), `bubblewrap` (`bwrap`)
 with unprivileged user namespaces, and Python 3.8+.
 
 ```bash
 git clone <this repo> ~/projects/ccw-bridge && cd ~/projects/ccw-bridge
-./install.sh
+./install-pc.sh   # or ./install.sh
 ```
 
-`install.sh` symlinks `bin/ccw` to `~/.local/bin/ccw` and `skill/ccw/SKILL.md` to
-`~/.gemini/config/skills/ccw/SKILL.md`, so `git pull` updates them in place. `./uninstall.sh`
-removes the symlinks (`--purge` also deletes `~/.local/state/ccw`; `~/.claude` is never touched).
+### Termux (Android)
+
+Requirements: Claude Code CLI (`claude` logged in with `claude auth login`) and Python 3.8+.
+`bwrap` is not required; `ccw` automatically uses direct subprocess fallback.
+
+```bash
+git clone <this repo> ~/Project/ccw-bridge && cd ~/Project/ccw-bridge
+./install-termux.sh   # or bash install.sh
+```
+
+`install-pc.sh` symlinks `bin/ccw` to `~/.local/bin/ccw`; `install-termux.sh` writes a thin Termux
+shebang wrapper in `~/.local/bin/ccw` pointing at `bin/ccw`. Both symlink `skill/ccw/SKILL.md` to
+`~/.gemini/config/skills/ccw/SKILL.md`, so `git pull` updates everything in place. `./uninstall.sh`
+removes the installed links/wrapper (`--purge` also deletes `~/.local/state/ccw`; `~/.claude` is
+never touched).
 
 ## Use
 
@@ -111,8 +134,10 @@ Exit codes:
 ## Layout
 
 ```text
-bin/ccw               CLI (Python, stdlib only): sessions, bwrap launch, stream-json parser
+bin/ccw               CLI (Python, stdlib only): sessions, bwrap/direct launch, stream-json parser
 skill/ccw/SKILL.md    Antigravity skill: when/how the orchestrator delegates via ccw
-install.sh            Symlinks bin/ccw and skill/ccw/SKILL.md
-uninstall.sh          Removes symlinks (--purge also clears ~/.local/state/ccw)
+install.sh            Shared installer (auto-detects Linux PC vs Termux; supports --pc / --termux)
+install-pc.sh         Linux PC installer (requires working bwrap namespaces)
+install-termux.sh     Termux installer (direct fallback, Termux shebang wrapper)
+uninstall.sh          Removes installed links/wrapper (--purge also clears ~/.local/state/ccw)
 ```

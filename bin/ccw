@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """ccw — run Claude Code (Opus / Sonnet / Haiku) as headless delegated sessions on your Claude subscription.
 
-Each turn runs unmodified `claude -p` inside a bubblewrap namespace using your local claude.ai
-OAuth subscription (never ANTHROPIC_API_KEY, never --bare, never bypassPermissions).
+Each turn runs unmodified `claude -p` inside a bubblewrap namespace on Linux (or directly on
+Termux / `--no-bwrap` where user namespaces are unavailable) using your local claude.ai OAuth
+subscription (never ANTHROPIC_API_KEY, never --bare, never bypassPermissions).
 
   ccw run    [-m opus|sonnet|haiku|MODEL] [-e low|medium|high|xhigh|max]
-             [--mode chat|work] [-n NAME] [-C DIR]
+             [--mode chat|work] [-n NAME] [-C DIR] [--no-bwrap]
              [--allow RULE ...] [--deny RULE ...] [--no-strict-mcp]
              (PROMPT | -f FILE | -)
-  ccw resume ID [-e ...] [--allow RULE ...] [--deny RULE ...] (MESSAGE | -f FILE | -)
+  ccw resume ID [-e ...] [--no-bwrap] [--allow RULE ...] [--deny RULE ...] (MESSAGE | -f FILE | -)
   ccw status [ID] [-n N]        list sessions, or recent activity of one session
   ccw result ID                 print the last final report again
   ccw stop ID                   interrupt a running session (resume it later)
@@ -21,6 +22,8 @@ agy/gem-style command(npm install) / write_file(path) / read_file(path) are conv
 """
 
 import argparse
+import ctypes
+import ctypes.util
 import fcntl
 import json
 import os
@@ -125,11 +128,59 @@ def find_claude():
     die("'claude' not found on PATH or at ~/.local/bin/claude")
 
 
-def find_bwrap():
+def is_termux():
+    return (
+        bool(os.environ.get("TERMUX_VERSION"))
+        or "/com.termux/" in os.environ.get("PREFIX", "")
+        or "/com.termux/" in sys.executable
+    )
+
+
+def resolve_isolation(no_bwrap=False):
+    """Return (bwrap_bin, isolation_mode) where isolation_mode is 'bwrap' or 'direct'."""
+    env_disable = os.environ.get("CCW_NO_BWRAP", "").strip().lower() in ("1", "true", "yes")
+    if no_bwrap or env_disable:
+        return None, "direct"
+
     found = shutil.which("bwrap")
-    if not found:
-        die("'bwrap' not found on PATH (install bubblewrap)")
-    return found
+    if found:
+        probe = subprocess.run(
+            [found, "--dev-bind", "/", "/", "--unshare-pid", "--proc", "/proc", "--", "true"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if probe.returncode == 0:
+            return found, "bwrap"
+        if is_termux():
+            return None, "direct"
+        die(
+            "bwrap can't create a namespace here (unprivileged user namespaces disabled?); "
+            "pass --no-bwrap or set CCW_NO_BWRAP=1 to run without bwrap isolation"
+        )
+
+    if is_termux():
+        return None, "direct"
+    die(
+        "'bwrap' not found on PATH (install bubblewrap, or pass --no-bwrap / CCW_NO_BWRAP=1 "
+        "to run without bwrap isolation)"
+    )
+
+
+_LIBC_PRCTL = None
+PR_SET_PDEATHSIG = 1
+
+
+def _load_prctl():
+    global _LIBC_PRCTL
+    if _LIBC_PRCTL is not None:
+        return _LIBC_PRCTL or None
+    try:
+        name = ctypes.util.find_library("c") or "libc.so"
+        libc = ctypes.CDLL(name, use_errno=True)
+        _LIBC_PRCTL = libc.prctl
+    except Exception:
+        _LIBC_PRCTL = False
+    return _LIBC_PRCTL or None
 
 
 def meta_path(sid):
@@ -283,9 +334,8 @@ def tool_allowed_override(tool_name, allow_rules):
     return any(r == tool_name or r.startswith(tool_name + "(") for r in allow_rules)
 
 
-def session_cmd(meta, resume, role_prompt):
+def session_cmd(meta, resume, role_prompt, bwrap_bin=None):
     claude_bin = find_claude()
-    bwrap_bin = find_bwrap()
 
     claude = [
         claude_bin,
@@ -322,6 +372,9 @@ def session_cmd(meta, resume, role_prompt):
         claude += ["--permission-mode", "acceptEdits", "--allowedTools", *allowed]
         if deny_rules:
             claude += ["--settings", json.dumps({"permissions": {"deny": deny_rules}})]
+
+    if not bwrap_bin:
+        return claude
 
     cmd = [bwrap_bin, "--dev-bind", "/", "/"]
     ssh_dir = HOME / ".ssh"
@@ -407,7 +460,7 @@ def is_quota_failure(result, rate_limit_info, assistant_error):
     return False
 
 
-def run_turn(meta, prompt, resume, role_prompt, log):
+def run_turn(meta, prompt, resume, role_prompt, log, bwrap_bin=None):
     started = time.time()
     log.write(json.dumps({
         "type": "ccw_turn",
@@ -415,12 +468,23 @@ def run_turn(meta, prompt, resume, role_prompt, log):
         "prompt": prompt[:2000],
         "model": meta["model"],
         "effort": meta["effort"],
+        "isolation": meta.get("isolation", "bwrap"),
         "time": started,
     }) + "\n")
     log.flush()
 
+    preexec = None
+    if not bwrap_bin:
+        prctl = _load_prctl()
+        if prctl:
+            def preexec():
+                try:
+                    prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+                except Exception:
+                    pass
+
     proc = subprocess.Popen(
-        session_cmd(meta, resume, role_prompt),
+        session_cmd(meta, resume, role_prompt, bwrap_bin=bwrap_bin),
         cwd=meta["cwd"],
         env=session_env(),
         stdin=subprocess.PIPE,
@@ -428,6 +492,7 @@ def run_turn(meta, prompt, resume, role_prompt, log):
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
+        preexec_fn=preexec,
     )
     meta.update(pid=proc.pid, status="running", updated=started)
     save_meta(meta)
@@ -523,17 +588,25 @@ def format_quota_line(rate_limit_info, run_cost):
     return f"[ccw] quota: {win_str} (subscription, overage={overage_str}) · ref≈${run_cost:.3f}"
 
 
-def run_session(meta, prompt, resume, role_prompt=""):
+def run_session(meta, prompt, resume, role_prompt="", no_bwrap=False):
     find_claude()
-    find_bwrap()
+    bwrap_bin, isolation = resolve_isolation(no_bwrap=no_bwrap)
+    meta["isolation"] = isolation
     acquire_slot(meta)
+
+    if isolation == "direct":
+        print(
+            "[ccw] note: bwrap unavailable/disabled — running direct subprocess "
+            "(no PID namespace or ~/.ssh masking)",
+            file=sys.stderr,
+        )
 
     log_path = STATE_DIR / meta["id"] / "stream.jsonl"
     started = time.time()
     try:
         with open(log_path, "a") as log:
             result, rl_info, assistant_err, fallback_text, stderr, rc, interrupted = run_turn(
-                meta, prompt, resume, role_prompt, log
+                meta, prompt, resume, role_prompt, log, bwrap_bin=bwrap_bin
             )
     finally:
         meta["pid"] = None
@@ -596,9 +669,10 @@ def run_session(meta, prompt, resume, role_prompt=""):
     save_meta(meta)
 
     secs = int((result.get("duration_ms") or ((time.time() - started) * 1000)) / 1000)
+    iso_str = " isolation=direct" if meta.get("isolation") == "direct" else ""
     print(
         f"[ccw] id={meta['id']} model={meta['model']} effort={meta['effort']} "
-        f"mode={meta['mode']} status=done time={secs // 60}m{secs % 60:02d}s turns={turns_this}"
+        f"mode={meta['mode']} status=done time={secs // 60}m{secs % 60:02d}s turns={turns_this}{iso_str}"
     )
     print(format_quota_line(rl_info, run_cost))
 
@@ -652,6 +726,7 @@ def cmd_run(args):
         "effort": effort,
         "mode": mode,
         "strict_mcp": not args.no_strict_mcp,
+        "no_bwrap": bool(args.no_bwrap),
         "cwd": cwd,
         "claude_session_id": None,
         "allow": expand_rules(args.allow),
@@ -667,7 +742,7 @@ def cmd_run(args):
     role_prompt = role_template.format(model=model)
     note = project_note(cwd)
     prompt = f"{note}{prompt_body}" if note else prompt_body
-    run_session(meta, prompt, resume=False, role_prompt=role_prompt)
+    run_session(meta, prompt, resume=False, role_prompt=role_prompt, no_bwrap=args.no_bwrap)
 
 
 def cmd_resume(args):
@@ -678,10 +753,12 @@ def cmd_resume(args):
         die(f"{meta['id']} has no Claude session yet (its first run never initialized); use ccw run")
     if args.effort:
         meta["effort"] = args.effort
+    if args.no_bwrap:
+        meta["no_bwrap"] = True
     meta["allow"] = expand_rules(meta.get("allow", []) + args.allow)
     meta["deny"] = expand_rules(meta.get("deny", []) + args.deny)
     prompt = read_prompt(args)
-    run_session(meta, prompt, resume=True)
+    run_session(meta, prompt, resume=True, no_bwrap=bool(meta.get("no_bwrap")))
 
 
 def cmd_status(args):
@@ -752,9 +829,10 @@ def cmd_status(args):
             elif etype == "system" and ev.get("subtype") == "permission_denied":
                 lines.append(f"✗ denied: {ev.get('tool_name', '?')}")
 
+    iso_str = f" isolation={meta['isolation']}" if meta.get("isolation") == "direct" else ""
     print(
         f"[ccw] id={meta['id']} status={st} model={meta.get('model')}-{meta.get('effort')} "
-        f"mode={meta.get('mode')} turns={meta.get('turns', 0)} tool steps={steps} "
+        f"mode={meta.get('mode')}{iso_str} turns={meta.get('turns', 0)} tool steps={steps} "
         f"ref≈${meta.get('cost_usd', 0):.3f} cwd={meta.get('cwd')}"
     )
     for item in lines[-args.n:]:
@@ -824,6 +902,7 @@ def main():
     r.add_argument("--allow", action="append", default=[], help="extra allow rule, e.g. 'Bash(npm install:*)'")
     r.add_argument("--deny", action="append", default=[], help="extra deny rule, e.g. 'Bash(curl:*)'")
     r.add_argument("--no-strict-mcp", action="store_true", help="allow user/remote MCP servers instead of disabling them")
+    r.add_argument("--no-bwrap", action="store_true", help="run directly without bubblewrap namespace isolation")
     r.add_argument("-f", "--file")
     r.add_argument("prompt", nargs="?")
     r.set_defaults(fn=cmd_run)
@@ -833,6 +912,7 @@ def main():
     s.add_argument("-e", "--effort", choices=EFFORTS)
     s.add_argument("--allow", action="append", default=[])
     s.add_argument("--deny", action="append", default=[])
+    s.add_argument("--no-bwrap", action="store_true", help="run directly without bubblewrap namespace isolation")
     s.add_argument("-f", "--file")
     s.add_argument("prompt", nargs="?")
     s.set_defaults(fn=cmd_resume)
