@@ -1,0 +1,118 @@
+# ccw-bridge
+
+Use Claude Code models (`opus`, `sonnet`, `haiku`) from inside Antigravity as delegated headless
+sessions on your Claude subscription (`claude.ai` OAuth), with no API billing.
+
+Antigravity stays the orchestrator. When you ask it to brainstorm/review with Claude Opus or
+delegate an implementation contract to Sonnet/Haiku, Antigravity runs `ccw` in the background and
+gets the final report back when the session exits.
+
+```text
+Antigravity session (orchestrator)
+  └─ run_command (BypassSandbox: true, background): ccw run -m sonnet -n task "..."
+       └─ bwrap namespace: ~/.ssh hidden, own PID namespace, scrubbed env
+            └─ claude -p --output-format stream-json --verbose
+                 --model <model> --effort <effort>
+                 --permission-mode <mode> --permission-prompts none
+                 --strict-mcp-config ...
+```
+
+## Subscription-only design
+
+- **Uses your Claude subscription (`claude.ai` OAuth) only.** `ANTHROPIC_API_KEY`,
+  `ANTHROPIC_AUTH_TOKEN`, and `ANTHROPIC_BASE_URL` are stripped from the worker environment.
+- **Runs the unmodified `claude` binary as a subprocess.** `ccw` never reads, copies, or proxies
+  `~/.claude/.credentials.json` or OAuth tokens.
+- **Never uses `--bare`** (which skips OAuth/keychain and demands an API key) and **never uses
+  `--dangerously-skip-permissions` / `bypassPermissions`**.
+- **No MCP / Node.js dependency.** Single-file Python 3.8+ CLI using only the Python standard
+  library.
+
+## Isolation and safety
+
+Each `ccw` turn runs `claude -p` inside a bubblewrap (`bwrap`) namespace:
+
+- `~/.ssh` is masked with an empty `tmpfs` (if `~/.ssh` exists).
+- `--unshare-pid --proc /proc --die-with-parent`: the session cannot inspect host processes, and
+  exiting or running `ccw stop <id>` tears down the PID namespace along with every background command
+  the worker started.
+- Environment variables scrubbed: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`,
+  `SSH_AUTH_SOCK`, `DBUS_SESSION_BUS_ADDRESS`, `ANTIGRAVITY_*`, `GEMINI_*`, `GOOGLE_*`.
+- `--strict-mcp-config` is enabled by default (disable with `--no-strict-mcp`) so remote/user MCP
+  tool schemas do not inflate token usage on your subscription windows.
+- Concurrency is capped at `2` active sessions by default (configure via `CCW_MAX_CONCURRENT`) to
+  protect 5-hour and 7-day subscription limits.
+
+What it does not stop: `work` mode has normal read/write access to your workspace and files readable
+by your user (except `~/.ssh`, `SSH_AUTH_SOCK`, and `DBUS_SESSION_BUS_ADDRESS`), so run `work` mode
+in a repo or worktree you can inspect and reset.
+
+## Models and modes
+
+| `ccw run -m` | Role | Default effort | Default mode |
+|---|---|---|---|
+| `opus` | brainstorming / review partner | `high` | `chat` |
+| `sonnet` (default) | implementation worker | `medium` | `work` |
+| `haiku` | lightweight / fast worker | `high` | `work` |
+
+Override with `-e low|medium|high|xhigh|max` and `--mode chat|work`. Custom model names or aliases
+are passed straight to `claude --model` (default effort `medium`, mode `work`).
+
+- **chat**: `--permission-mode dontAsk --permission-prompts none` with read/search tools (`Read`,
+  `Glob`, `Grep`, `WebSearch`, `WebFetch`), read-only Bash commands (`ls`, `cat`, `head`, `tail`,
+  `wc`, `grep`, `rg`, `find`, `tree`, `file`, `stat`, `git log/show/diff/status/blame/grep/ls-files/branch/rev-parse`),
+  and `Write`, `Edit`, `NotebookEdit` disabled. Shell redirections and unlisted commands are denied.
+- **work**: `--permission-mode acceptEdits --permission-prompts none` with standard workspace tools
+  and a default deny list (`git push`, `git reset --hard`, `git clean`, `git checkout --`, `rm -rf`,
+  `sudo`, `gh pr merge`, `gh repo delete`).
+
+Add per-session rules with `--allow` / `--deny` in Claude syntax (`Bash(npm install:*)`,
+`Edit(path)`, `Write(path)`). `gem`-style rules (`command(npm install)`, `write_file(path)`) are
+converted automatically.
+
+Claude reads `CLAUDE.md` and `AGENTS.md`, not `GEMINI.md`. If a project has only `GEMINI.md`, `ccw`
+prepends a note instructing Claude to read it first.
+
+## Install (Linux)
+
+Requirements: Claude Code CLI (`claude` logged in with `claude auth login`), `bubblewrap` (`bwrap`)
+with unprivileged user namespaces, and Python 3.8+.
+
+```bash
+git clone <this repo> ~/projects/ccw-bridge && cd ~/projects/ccw-bridge
+./install.sh
+```
+
+`install.sh` symlinks `bin/ccw` to `~/.local/bin/ccw` and `skill/ccw/SKILL.md` to
+`~/.gemini/config/skills/ccw/SKILL.md`, so `git pull` updates them in place. `./uninstall.sh`
+removes the symlinks (`--purge` also deletes `~/.local/state/ccw`; `~/.claude` is never touched).
+
+## Use
+
+```bash
+ccw run -m opus -n design -f brief.md                # new session (prompt: arg, -f FILE, or - for stdin)
+ccw resume design-1a2b "Here's my counterpoint: ..." # follow-up, same context
+ccw run -m sonnet "Implement plans/PLAN.md; run tests"
+ccw resume son-3c4d --allow 'Bash(npm install:*)' "allowed now, continue"
+ccw status            # list sessions with status, 5h quota, and reference cost
+ccw status son-3c4d   # recent tool calls and latest text
+ccw result son-3c4d   # print the final report again
+ccw stop son-3c4d     # interrupt; continue later with resume
+```
+
+Exit codes:
+
+- `0`: completed (`status=done`). Header reports 5h/7d subscription window utilization, `overage`
+  flag, reference cost, token breakdown, any `permission_denials`, and report file path.
+- `1`: stopped (`status=stopped`), error (`status=error`), or concurrency limit reached.
+- `2`: authentication failure (`status=auth`) — run `claude auth login`, then `ccw resume <id>`.
+- `3`: subscription usage limit (`status=quota`) — prints reset time, then `ccw resume <id>` later.
+
+## Layout
+
+```text
+bin/ccw               CLI (Python, stdlib only): sessions, bwrap launch, stream-json parser
+skill/ccw/SKILL.md    Antigravity skill: when/how the orchestrator delegates via ccw
+install.sh            Symlinks bin/ccw and skill/ccw/SKILL.md
+uninstall.sh          Removes symlinks (--purge also clears ~/.local/state/ccw)
+```

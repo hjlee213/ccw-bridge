@@ -1,0 +1,83 @@
+---
+name: ccw
+description: >-
+  Delegate brainstorming, code review, or implementation work to Claude Code (Opus, Sonnet, Haiku)
+  through the local `ccw` CLI bridge on the user's Claude subscription (no API billing). Use when
+  the user asks to brainstorm, debate, review, or get a second opinion with Claude / Opus, or to
+  hand implementation work to Claude / Sonnet / Haiku as a worker. Covers `ccw run/resume/status/result/stop`,
+  Antigravity background execution (`BypassSandbox: true`, `WaitMsBeforeAsync: 500`), and the
+  brainstorming and worker-contract workflows.
+---
+
+# ccw: Claude Code (Opus / Sonnet / Haiku) as delegated sessions
+
+`ccw` (`~/.local/bin/ccw`) starts a headless `claude -p` session inside a bubblewrap (`bwrap`)
+namespace using the user's local `claude.ai` OAuth subscription. Never run `ANTHROPIC_API_KEY`,
+`--bare`, or `--dangerously-skip-permissions` / `bypassPermissions` with `ccw`.
+
+| Model | Role | Defaults |
+|---|---|---|
+| `-m opus` | brainstorming / review partner | effort `high`, mode `chat`: read files, search, web search, read-only Bash (`ls`, `cat`, `grep`, `rg`, `find`, `git log/show/diff/status/...`); writes and other commands denied |
+| `-m sonnet` (default) | implementation worker | effort `medium`, mode `work`: edits + shell (`acceptEdits`), with `git push`, `git reset --hard`, `git clean`, `git checkout --`, `rm -rf`, `sudo`, `gh pr merge`, `gh repo delete` denied |
+| `-m haiku` | lightweight / fast worker | effort `high`, mode `work` |
+
+Override with `-e low|medium|high|xhigh|max` and `--mode chat|work`. Custom model IDs/aliases are also accepted.
+
+## Commands
+
+```bash
+ccw run -m opus -n idea -f /path/to/brief.md          # new session; prompt from arg, -f FILE, or - (stdin)
+ccw run -m sonnet -n task "Implement plans/PLAN.md"   # default model=sonnet, mode=work
+ccw resume <id> "follow-up message"                   # same session, context kept
+ccw resume <id> --allow 'Bash(npm install:*)' "..."   # re-run after policy denial with an extra allow rule
+ccw status                                            # list sessions (status, turns, 5h quota, ref cost)
+ccw status <id>                                       # recent tool calls + latest text
+ccw result <id>                                       # print the last final report again
+ccw stop <id>                                         # interrupt; continue later with ccw resume
+```
+
+## Antigravity Execution Rules
+
+- **Always run `ccw` with `BypassSandbox: true`.** Antigravity's default terminal sandbox blocks
+  network access and `~/.claude` / `~/.local/share/claude`.
+- **Run `ccw run` and `ccw resume` in the background (`WaitMsBeforeAsync: 500`), then stop calling tools
+  and wait for the completion notification.** Do not poll `ccw status` in a loop; call `ccw status <id>`
+  only when the user asks for progress or a run appears stuck.
+- **Keep commands prefix-matchable.** Invoke `ccw run ...` / `ccw resume ...` directly without shell
+  wrappers (`env`, `$(...)`, `&`, or chained `&&`) so the user can auto-approve the `ccw` prefix.
+- **Never invoke nested `agy -p` inside or alongside `ccw` tests.**
+- **Scope files tightly to protect the 5h / 7d subscription limits.** Name the exact files Claude should
+  read rather than letting it scan the whole repo. Keep concurrent sessions to the default max of 2.
+- Claude sessions cannot ask interactive questions mid-run (`--permission-prompts none`). Put all
+  requirements into the prompt or brief file.
+- `--allow` / `--deny` accept Claude syntax (`Bash(npm install:*)`, `Edit(path)`, `Write(path)`) and
+  automatically convert agy/gem syntax (`command(npm install)`, `write_file(path)`).
+- Claude reads `CLAUDE.md` and `AGENTS.md`, not `GEMINI.md`. When a project only has `GEMINI.md`, `ccw`
+  automatically prepends a note pointing Claude to `GEMINI.md`.
+
+## Brainstorming with Opus
+
+1. Write a focused brief file (problem, constraints, exact files to read, expected output format).
+   For an independent round, omit your own conclusions to avoid anchoring.
+2. Launch `ccw run -m opus -n <topic> -f brief.md` in the background (`BypassSandbox: true`, `WaitMsBeforeAsync: 500`).
+3. Use the `[ccw] report file:` path directly when relaying or posting Opus's reply without retyping it.
+4. Send follow-up rounds with `ccw resume <id> -f round2.md`. Start a fresh session for a new topic.
+
+## Worker Flow with Sonnet / Haiku
+
+1. Write a clear contract (scope, target files, acceptance checks, what not to touch).
+2. Launch `ccw run -m sonnet -n <task> "Implement ..."` in the background (`BypassSandbox: true`, `WaitMsBeforeAsync: 500`).
+3. When notified of completion, verify directly (`git diff --stat`, run tests yourself) rather than
+   trusting the report alone.
+4. Send fixes to the same session with `ccw resume <id> "test X failed because ...; fix it"`.
+
+## Troubleshooting
+
+- Exit code `1`, `status=stopped` or `error`: inspect output or `ccw status <id>`; resume with `ccw resume <id> "..."`.
+- Exit code `2`, `status=auth`: Claude subscription session expired or missing. Tell the user to run
+  `claude auth login` in their terminal, then run `ccw resume <id> "..."`.
+- Exit code `3`, `status=quota`: 5-hour or 7-day subscription limit reached. Report the reset time printed
+  by `ccw` and stop launching new sessions until reset; resume later with `ccw resume <id> "..."`.
+- `concurrency limit reached`: wait for an active session to finish or run `ccw stop <id>` (override
+  with `CCW_MAX_CONCURRENT` if explicitly needed).
+- Per-session metadata, raw stream-json events, and reports live in `~/.local/state/ccw/<id>/`.

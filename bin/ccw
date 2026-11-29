@@ -1,0 +1,858 @@
+#!/usr/bin/env python3
+"""ccw — run Claude Code (Opus / Sonnet / Haiku) as headless delegated sessions on your Claude subscription.
+
+Each turn runs unmodified `claude -p` inside a bubblewrap namespace using your local claude.ai
+OAuth subscription (never ANTHROPIC_API_KEY, never --bare, never bypassPermissions).
+
+  ccw run    [-m opus|sonnet|haiku|MODEL] [-e low|medium|high|xhigh|max]
+             [--mode chat|work] [-n NAME] [-C DIR]
+             [--allow RULE ...] [--deny RULE ...] [--no-strict-mcp]
+             (PROMPT | -f FILE | -)
+  ccw resume ID [-e ...] [--allow RULE ...] [--deny RULE ...] (MESSAGE | -f FILE | -)
+  ccw status [ID] [-n N]        list sessions, or recent activity of one session
+  ccw result ID                 print the last final report again
+  ccw stop ID                   interrupt a running session (resume it later)
+
+Defaults: opus   -> effort high,   mode chat (read files + read-only shell commands, web search)
+          sonnet -> effort medium, mode work (edits + shell, minus a deny list)
+          haiku  -> effort high,   mode work
+Rules use Claude syntax (Bash(npm install:*), Edit(path), Write(path));
+agy/gem-style command(npm install) / write_file(path) / read_file(path) are converted.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+HOME = Path.home()
+STATE_DIR = HOME / ".local/state/ccw"
+
+DEFAULT_EFFORT = {"opus": "high", "sonnet": "medium", "haiku": "high"}
+DEFAULT_MODE = {"opus": "chat", "sonnet": "work", "haiku": "work"}
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+DEFAULT_MAX_CONCURRENT = 2
+
+CHAT_COMMANDS = [
+    "ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "tree", "file", "stat",
+    "git log", "git show", "git diff", "git status", "git blame", "git grep",
+    "git ls-files", "git branch", "git rev-parse",
+]
+CHAT_TOOLS = ["Read", "Glob", "Grep", "WebSearch", "WebFetch"]
+CHAT_DENY_TOOLS = ["Write", "Edit", "NotebookEdit"]
+
+WORK_TOOLS = [
+    "Read", "Edit", "Write", "Glob", "Grep", "Bash",
+    "WebSearch", "WebFetch", "NotebookEdit", "Task",
+]
+WORK_DENY = [
+    "Bash(git push:*)",
+    "Bash(git reset --hard:*)",
+    "Bash(git clean:*)",
+    "Bash(git checkout --:*)",
+    "Bash(rm -rf:*)",
+    "Bash(sudo:*)",
+    "Bash(gh pr merge:*)",
+    "Bash(gh repo delete:*)",
+]
+
+CHAT_ROLE = (
+    "You are Claude ({model}), a brainstorming and review partner for Antigravity (Gemini), "
+    "who is orchestrating this work and will relay your replies. Think independently: challenge "
+    "assumptions, point out risks and missing options, and say plainly when you disagree. "
+    "You may read files, search, and run read-only commands (ls, cat, grep, git log/diff/show, ...) "
+    "in the working directory for context, but do not modify anything. Write/edit tools and other "
+    "commands are denied by policy. Keep replies focused and skimmable; end with your concrete "
+    "recommendation or the open questions you want Antigravity to answer."
+)
+WORK_ROLE = (
+    "You are Claude ({model}), a worker session delegated a task by Antigravity (Gemini), who "
+    "orchestrates the project. Follow the task/contract you are given; if it is ambiguous, make "
+    "the most reasonable choice and note it. You run unattended: nobody can answer questions "
+    "mid-task, and some tool calls may be denied by policy (do not retry a denied call; work "
+    "around it or report it). Do not commit, push, or rewrite git history unless told to. "
+    "Finish with a short report: what you did, files changed, how you verified it (tests run "
+    "and results), and anything left open or blocked."
+)
+
+DROP_ENV_EXACT = {
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "SSH_AUTH_SOCK",
+    "DBUS_SESSION_BUS_ADDRESS",
+}
+DROP_ENV_PREFIXES = ("ANTIGRAVITY_", "GEMINI_", "GOOGLE_")
+
+
+def die(msg, code=1):
+    print(f"ccw: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def fmt_tokens(n):
+    return f"{n / 1000:.0f}k" if n >= 1000 else str(n)
+
+
+def fmt_reset(ts):
+    if not ts:
+        return "unknown"
+    try:
+        dt = datetime.fromtimestamp(float(ts))
+        return dt.strftime("%Y-%m-%d %H:%M %Z").strip()
+    except (ValueError, OSError, OverflowError):
+        return str(ts)
+
+
+# ---------------------------------------------------------------- binary & state
+
+def find_claude():
+    found = shutil.which("claude")
+    if found:
+        return found
+    local_bin = HOME / ".local/bin/claude"
+    if local_bin.is_file() and os.access(local_bin, os.X_OK):
+        return str(local_bin)
+    die("'claude' not found on PATH or at ~/.local/bin/claude")
+
+
+def find_bwrap():
+    found = shutil.which("bwrap")
+    if not found:
+        die("'bwrap' not found on PATH (install bubblewrap)")
+    return found
+
+
+def meta_path(sid):
+    return STATE_DIR / sid / "meta.json"
+
+
+def load_meta(sid):
+    p = meta_path(sid)
+    if not p.exists():
+        matches = (
+            [d.name for d in STATE_DIR.iterdir()
+             if d.is_dir() and d.name.startswith(sid) and (d / "meta.json").exists()]
+            if STATE_DIR.exists() else []
+        )
+        if len(matches) != 1:
+            die(f"no session '{sid}'" + (f" (ambiguous: {', '.join(sorted(matches))})" if matches else ""))
+        p = meta_path(matches[0])
+    return json.loads(p.read_text())
+
+
+def save_meta(meta):
+    p = meta_path(meta["id"])
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(meta, indent=2))
+    tmp.replace(p)
+
+
+def alive(pid):
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def is_session_active(m):
+    return m.get("status") in ("starting", "running") and (
+        alive(m.get("pid")) or alive(m.get("launcher_pid"))
+    )
+
+
+def max_concurrent_limit():
+    raw = os.environ.get("CCW_MAX_CONCURRENT")
+    if raw is None or raw == "":
+        return DEFAULT_MAX_CONCURRENT
+    try:
+        val = int(raw)
+        return max(0, val)
+    except ValueError:
+        die(f"invalid CCW_MAX_CONCURRENT={raw!r} (expected integer >= 0)")
+
+
+def acquire_slot(meta):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = STATE_DIR / ".launch.lock"
+    limit = max_concurrent_limit()
+    with open(lock_path, "a+") as lock_fp:
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+        active = []
+        for d in STATE_DIR.iterdir():
+            mp = d / "meta.json"
+            if not d.is_dir() or not mp.exists() or d.name == meta["id"]:
+                continue
+            try:
+                other = json.loads(mp.read_text())
+            except ValueError:
+                continue
+            if is_session_active(other):
+                active.append(other["id"])
+        if limit > 0 and len(active) >= limit:
+            die(
+                f"concurrency limit reached ({len(active)}/{limit} active: {', '.join(sorted(active))}); "
+                f"wait, run `ccw stop <id>`, or set CCW_MAX_CONCURRENT"
+            )
+        meta["status"] = "starting"
+        meta["launcher_pid"] = os.getpid()
+        meta["pid"] = None
+        meta["updated"] = time.time()
+        save_meta(meta)
+
+
+# ---------------------------------------------------------------- rules & prompt
+
+def read_prompt(args):
+    if getattr(args, "file", None):
+        return Path(args.file).read_text()
+    if args.prompt == "-" or (args.prompt is None and not sys.stdin.isatty()):
+        return sys.stdin.read()
+    if not args.prompt:
+        die("no prompt given (argument, -f FILE, or - for stdin)")
+    return args.prompt
+
+
+def claude_rules(rule):
+    """Accept Claude rules as-is; convert agy/gem command(...)/write_file(...)/read_file(...)."""
+    rule = rule.strip()
+    if not rule:
+        return []
+    if rule.startswith("command(") and rule.endswith(")"):
+        inner = rule[len("command("):-1].strip()
+        if not inner or inner == "*":
+            return ["Bash"]
+        if inner.endswith(":*"):
+            inner = inner[:-2].strip()
+        return [f"Bash({inner}:*)"]
+    if rule.startswith("write_file(") and rule.endswith(")"):
+        inner = rule[len("write_file("):-1].strip()
+        if not inner or inner == "*":
+            return ["Write", "Edit"]
+        return [f"Write({inner})", f"Edit({inner})"]
+    if rule.startswith("read_file(") and rule.endswith(")"):
+        inner = rule[len("read_file("):-1].strip()
+        if not inner or inner == "*":
+            return ["Read"]
+        return [f"Read({inner})"]
+    return [rule]
+
+
+def expand_rules(rules):
+    out = []
+    for r in rules:
+        for converted in claude_rules(r):
+            if converted not in out:
+                out.append(converted)
+    return out
+
+
+def project_note(cwd):
+    """Claude reads CLAUDE.md / AGENTS.md, not GEMINI.md: point it at GEMINI.md when that is all there is."""
+    d = Path(cwd)
+    for folder in [d, *d.parents]:
+        names = {p.name for p in folder.iterdir()} if folder.is_dir() else set()
+        if names & {"CLAUDE.md", "AGENTS.md"}:
+            return ""
+        if "GEMINI.md" in names:
+            return (
+                f"Project instructions are in {folder / 'GEMINI.md'}; read that file before "
+                "anything else and follow it.\n"
+            )
+        if ".git" in names or folder == HOME:
+            return ""
+    return ""
+
+
+# ---------------------------------------------------------------- command & env
+
+def tool_allowed_override(tool_name, allow_rules):
+    return any(r == tool_name or r.startswith(tool_name + "(") for r in allow_rules)
+
+
+def session_cmd(meta, resume, role_prompt):
+    claude_bin = find_claude()
+    bwrap_bin = find_bwrap()
+
+    claude = [
+        claude_bin,
+        "-p",
+        "--output-format", "stream-json",
+        "--verbose",
+        "--model", meta["model"],
+        "--effort", meta["effort"],
+        "--permission-prompts", "none",
+        "--no-chrome",
+    ]
+    if meta.get("strict_mcp", True):
+        claude.append("--strict-mcp-config")
+    if resume:
+        claude += ["--resume", meta["claude_session_id"]]
+    else:
+        claude += ["-n", f"[ccw] {meta['id']}", "--append-system-prompt", role_prompt]
+
+    allow_extra = meta.get("allow", [])
+    deny_extra = meta.get("deny", [])
+
+    if meta["mode"] == "chat":
+        allowed = list(CHAT_TOOLS) + [f"Bash({c}:*)" for c in CHAT_COMMANDS] + allow_extra
+        deny_tools = [t for t in CHAT_DENY_TOOLS if not tool_allowed_override(t, allow_extra)]
+        deny_rules = list(deny_tools) + list(deny_extra)
+        claude += ["--permission-mode", "dontAsk", "--allowedTools", *allowed]
+        if deny_tools:
+            claude += ["--disallowedTools", *deny_tools]
+        if deny_rules:
+            claude += ["--settings", json.dumps({"permissions": {"deny": deny_rules}})]
+    else:
+        allowed = list(WORK_TOOLS) + allow_extra
+        deny_rules = list(WORK_DENY) + list(deny_extra)
+        claude += ["--permission-mode", "acceptEdits", "--allowedTools", *allowed]
+        if deny_rules:
+            claude += ["--settings", json.dumps({"permissions": {"deny": deny_rules}})]
+
+    cmd = [bwrap_bin, "--dev-bind", "/", "/"]
+    ssh_dir = HOME / ".ssh"
+    if ssh_dir.is_dir():
+        cmd += ["--tmpfs", str(ssh_dir.resolve())]
+    cmd += [
+        "--unshare-pid",
+        "--proc", "/proc",
+        "--die-with-parent",
+        "--chdir", meta["cwd"],
+        "--",
+        *claude,
+    ]
+    return cmd
+
+
+def session_env():
+    return {
+        k: v for k, v in os.environ.items()
+        if k not in DROP_ENV_EXACT and not k.startswith(DROP_ENV_PREFIXES)
+    }
+
+
+# ---------------------------------------------------------------- running a turn
+
+def describe_tool_input(name, tool_input, cwd=""):
+    if not isinstance(tool_input, dict):
+        return name
+    for k in ("command", "file_path", "path", "notebook_path", "pattern", "query", "url", "prompt", "description"):
+        if tool_input.get(k):
+            val = str(tool_input[k]).splitlines()[0]
+            if cwd and val.startswith(cwd.rstrip("/") + "/"):
+                val = val[len(cwd.rstrip("/")) + 1:]
+            return f"{name}: {val[:110]}"
+    return name
+
+
+def format_denial(denial, cwd=""):
+    name = denial.get("tool_name") or "?"
+    ti = denial.get("tool_input") or {}
+    if name == "Bash" and ti.get("command"):
+        cmd = str(ti["command"]).splitlines()[0]
+        return f"Bash({cmd[:110]})"
+    if name in ("Write", "Edit", "Read", "NotebookEdit"):
+        path = ti.get("file_path") or ti.get("notebook_path") or ti.get("path")
+        if path:
+            val = str(path)
+            if cwd and val.startswith(cwd.rstrip("/") + "/"):
+                val = val[len(cwd.rstrip("/")) + 1:]
+            return f"{name}({val[:110]})"
+    return describe_tool_input(name, ti, cwd)
+
+
+def is_auth_failure(result, assistant_error, stderr):
+    if assistant_error == "authentication_failed":
+        return True
+    if result:
+        if result.get("terminal_reason") == "authentication_failed":
+            return True
+        if result.get("api_error_status") in (401, 403):
+            return True
+        text = str(result.get("result") or "").lower()
+        if result.get("is_error") and (
+            "authentication_failed" in text or "not logged in" in text or "please run /login" in text
+            or "oauth token has expired" in text or "invalid api key" in text
+        ):
+            return True
+    low_err = stderr.lower()
+    return "not logged in" in low_err or "authentication_failed" in low_err
+
+
+def is_quota_failure(result, rate_limit_info, assistant_error):
+    if assistant_error == "rate_limit":
+        return True
+    if rate_limit_info and rate_limit_info.get("status") == "rejected" and not rate_limit_info.get("isUsingOverage"):
+        return True
+    if result and result.get("is_error"):
+        if result.get("api_error_status") == 429:
+            return True
+        text = str(result.get("result") or "").lower()
+        if any(m in text for m in ("rate limit", "usage limit", "5-hour limit", "weekly limit", "quota exceeded")):
+            return True
+    return False
+
+
+def run_turn(meta, prompt, resume, role_prompt, log):
+    started = time.time()
+    log.write(json.dumps({
+        "type": "ccw_turn",
+        "resume": resume,
+        "prompt": prompt[:2000],
+        "model": meta["model"],
+        "effort": meta["effort"],
+        "time": started,
+    }) + "\n")
+    log.flush()
+
+    proc = subprocess.Popen(
+        session_cmd(meta, resume, role_prompt),
+        cwd=meta["cwd"],
+        env=session_env(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    meta.update(pid=proc.pid, status="running", updated=started)
+    save_meta(meta)
+
+    state = {"interrupted": False}
+
+    def forward(signum, _frame):
+        state["interrupted"] = True
+        try:
+            os.killpg(proc.pid, signal.SIGINT)
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGTERM, forward)
+    signal.signal(signal.SIGINT, forward)
+
+    def feed_stdin():
+        try:
+            proc.stdin.write(prompt)
+            proc.stdin.flush()
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    stdin_thread = threading.Thread(target=feed_stdin, daemon=True)
+    stdin_thread.start()
+
+    err_lines = []
+    err_thread = threading.Thread(target=lambda: err_lines.extend(proc.stderr), daemon=True)
+    err_thread.start()
+
+    result = None
+    rate_limit_info = None
+    assistant_error = None
+    last_texts = []
+
+    for line in proc.stdout:
+        log.write(line)
+        log.flush()
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        etype = ev.get("type")
+        subtype = ev.get("subtype")
+        if etype == "system" and subtype == "init":
+            if ev.get("session_id") and not meta.get("claude_session_id"):
+                meta["claude_session_id"] = ev["session_id"]
+            if "apiKeySource" in ev:
+                meta["api_key_source"] = ev["apiKeySource"]
+            if ev.get("model"):
+                meta["resolved_model"] = ev["model"]
+            save_meta(meta)
+        elif etype == "assistant":
+            if ev.get("error"):
+                assistant_error = ev["error"]
+            msg = ev.get("message") or {}
+            for block in msg.get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "text" and block.get("text"):
+                    last_texts.append(block["text"])
+        elif etype == "rate_limit_event":
+            if isinstance(ev.get("rate_limit_info"), dict):
+                rate_limit_info = ev["rate_limit_info"]
+        elif etype == "result":
+            result = ev
+
+    proc.wait()
+    stdin_thread.join(timeout=2)
+    err_thread.join(timeout=5)
+    stderr = "".join(err_lines)
+    fallback_text = last_texts[-1] if last_texts else ""
+    return result, rate_limit_info, assistant_error, fallback_text, stderr, proc.returncode, state["interrupted"]
+
+
+def format_quota_line(rate_limit_info, run_cost):
+    if not rate_limit_info:
+        return f"[ccw] quota: subscription · ref≈${run_cost:.3f}"
+    uw = rate_limit_info.get("unifiedWindows") or {}
+    h5 = (uw.get("five_hour") or {}).get("utilization")
+    d7 = (uw.get("seven_day") or {}).get("utilization")
+    parts = []
+    if isinstance(h5, (int, float)):
+        parts.append(f"5h {round(h5 * 100)}%")
+    if isinstance(d7, (int, float)):
+        parts.append(f"7d {round(d7 * 100)}%")
+    overage = rate_limit_info.get("isUsingOverage")
+    overage_str = "true" if overage is True else ("false" if overage is False else "unknown")
+    win_str = " / ".join(parts) if parts else "window n/a"
+    return f"[ccw] quota: {win_str} (subscription, overage={overage_str}) · ref≈${run_cost:.3f}"
+
+
+def run_session(meta, prompt, resume, role_prompt=""):
+    find_claude()
+    find_bwrap()
+    acquire_slot(meta)
+
+    log_path = STATE_DIR / meta["id"] / "stream.jsonl"
+    started = time.time()
+    try:
+        with open(log_path, "a") as log:
+            result, rl_info, assistant_err, fallback_text, stderr, rc, interrupted = run_turn(
+                meta, prompt, resume, role_prompt, log
+            )
+    finally:
+        meta["pid"] = None
+        meta["launcher_pid"] = None
+        meta["updated"] = time.time()
+
+    if rl_info:
+        meta["rate_limit"] = rl_info
+
+    run_cost = round(float((result or {}).get("total_cost_usd") or 0.0), 4)
+    meta["cost_usd"] = round(float(meta.get("cost_usd", 0.0)) + run_cost, 4)
+
+    if is_auth_failure(result, assistant_err, stderr):
+        meta["status"] = "auth"
+        save_meta(meta)
+        print(f"[ccw] id={meta['id']} status=auth — Claude subscription authentication failed")
+        print(f"[ccw] run `claude auth login` in your terminal, then `ccw resume {meta['id']} \"...\"`")
+        sys.exit(2)
+
+    if is_quota_failure(result, rl_info, assistant_err):
+        meta["status"] = "quota"
+        save_meta(meta)
+        resets_at = (rl_info or {}).get("resetsAt")
+        if not resets_at and rl_info:
+            uw = rl_info.get("unifiedWindows") or {}
+            resets_at = (uw.get("five_hour") or {}).get("resetsAt") or (uw.get("seven_day") or {}).get("resetsAt")
+        print(f"[ccw] id={meta['id']} status=quota — Claude subscription usage limit reached")
+        print(f"[ccw] resets at: {fmt_reset(resets_at)} · resume later with: ccw resume {meta['id']} \"...\"")
+        sys.exit(3)
+
+    term_reason = (result or {}).get("terminal_reason")
+    if interrupted or (result is None and rc in (-2, -15, 130, 143)) or term_reason in ("aborted", "interrupted"):
+        meta["status"] = "stopped"
+        save_meta(meta)
+        print(f"[ccw] id={meta['id']} stopped (exit {rc}) ref≈${run_cost:.3f} — resume with: ccw resume {meta['id']} \"...\"")
+        sys.exit(1)
+
+    if result is None or result.get("is_error"):
+        meta["status"] = "error"
+        text = ((result or {}).get("result") or fallback_text or "").strip()
+        if text:
+            (STATE_DIR / meta["id"] / "result.md").write_text(text)
+        save_meta(meta)
+        print(f"[ccw] id={meta['id']} error (exit {rc}) ref≈${run_cost:.3f} — resume with: ccw resume {meta['id']} \"...\"")
+        if text:
+            print(text[:1000])
+        tail = "\n".join(stderr.strip().splitlines()[-15:])
+        if tail:
+            print(tail[-2000:])
+        sys.exit(1)
+
+    text = result.get("result")
+    if text is None or text == "":
+        text = fallback_text
+    (STATE_DIR / meta["id"] / "result.md").write_text(text)
+
+    turns_this = int(result.get("num_turns") or 1)
+    meta["turns"] = int(meta.get("turns", 0)) + turns_this
+    meta["status"] = "done"
+    save_meta(meta)
+
+    secs = int((result.get("duration_ms") or ((time.time() - started) * 1000)) / 1000)
+    print(
+        f"[ccw] id={meta['id']} model={meta['model']} effort={meta['effort']} "
+        f"mode={meta['mode']} status=done time={secs // 60}m{secs % 60:02d}s turns={turns_this}"
+    )
+    print(format_quota_line(rl_info, run_cost))
+
+    model_usage = result.get("modelUsage") or {}
+    for model_name, u in sorted(model_usage.items()):
+        in_tok = int(u.get("inputTokens") or 0)
+        cr_tok = int(u.get("cacheReadInputTokens") or 0)
+        cc_tok = int(u.get("cacheCreationInputTokens") or 0)
+        out_tok = int(u.get("outputTokens") or 0)
+        print(
+            f"[ccw]   {model_name}: in {fmt_tokens(in_tok)} / cache_read {fmt_tokens(cr_tok)} / "
+            f"cache_create {fmt_tokens(cc_tok)} / out {fmt_tokens(out_tok)}"
+        )
+
+    api_src = meta.get("api_key_source")
+    if api_src and api_src != "none":
+        print(f"[ccw] WARNING: apiKeySource={api_src!r} (expected 'none' for subscription OAuth)")
+
+    raw_denials = result.get("permission_denials") or []
+    denials = list(dict.fromkeys(format_denial(d, meta["cwd"]) for d in raw_denials))
+    if denials:
+        print("[ccw] denied by policy: " + "; ".join(denials))
+        print(f"[ccw]   to allow, resume with: ccw resume {meta['id']} --allow '{denials[0]}' \"...\"")
+
+    if term_reason and term_reason != "completed":
+        print(f"[ccw] finished early: {term_reason}")
+
+    print(f"[ccw] follow up: ccw resume {meta['id']} \"...\"")
+    print(f"[ccw] report file: {STATE_DIR / meta['id'] / 'result.md'}")
+    print("--- result ---")
+    print(text)
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_run(args):
+    model = args.model
+    effort = args.effort or DEFAULT_EFFORT.get(model, "medium")
+    mode = args.mode or DEFAULT_MODE.get(model, "work")
+    cwd = str(Path(args.cwd).resolve())
+    prompt_body = read_prompt(args)
+
+    sid = f"{args.name or model[:3]}-{secrets.token_hex(2)}"
+    while meta_path(sid).exists():
+        sid = f"{args.name or model[:3]}-{secrets.token_hex(2)}"
+
+    meta = {
+        "id": sid,
+        "backend": "claude",
+        "model": model,
+        "effort": effort,
+        "mode": mode,
+        "strict_mcp": not args.no_strict_mcp,
+        "cwd": cwd,
+        "claude_session_id": None,
+        "allow": expand_rules(args.allow),
+        "deny": expand_rules(args.deny),
+        "created": time.time(),
+        "updated": time.time(),
+        "turns": 0,
+        "cost_usd": 0.0,
+        "status": "new",
+    }
+
+    role_template = CHAT_ROLE if mode == "chat" else WORK_ROLE
+    role_prompt = role_template.format(model=model)
+    note = project_note(cwd)
+    prompt = f"{note}{prompt_body}" if note else prompt_body
+    run_session(meta, prompt, resume=False, role_prompt=role_prompt)
+
+
+def cmd_resume(args):
+    meta = load_meta(args.id)
+    if is_session_active(meta):
+        die(f"{meta['id']} is still running; wait for it or `ccw stop {meta['id']}` first")
+    if not meta.get("claude_session_id"):
+        die(f"{meta['id']} has no Claude session yet (its first run never initialized); use ccw run")
+    if args.effort:
+        meta["effort"] = args.effort
+    meta["allow"] = expand_rules(meta.get("allow", []) + args.allow)
+    meta["deny"] = expand_rules(meta.get("deny", []) + args.deny)
+    prompt = read_prompt(args)
+    run_session(meta, prompt, resume=True)
+
+
+def cmd_status(args):
+    if not args.id:
+        if not STATE_DIR.exists():
+            print("no ccw sessions yet")
+            return
+        rows = []
+        for d in STATE_DIR.iterdir():
+            mp = d / "meta.json"
+            if not d.is_dir() or not mp.exists():
+                continue
+            try:
+                m = json.loads(mp.read_text())
+            except ValueError:
+                continue
+            st = m.get("status", "new")
+            if st in ("starting", "running") and not is_session_active(m):
+                st = "dead"
+            m["_display_status"] = st
+            rows.append(m)
+        if not rows:
+            print("no ccw sessions yet")
+            return
+        rows.sort(key=lambda m: m.get("updated", m.get("created", 0)), reverse=True)
+        for m in rows[: args.n * 3]:
+            age = max(0, int(time.time() - m.get("updated", m.get("created", 0))))
+            rl = m.get("rate_limit") or {}
+            h5 = ((rl.get("unifiedWindows") or {}).get("five_hour") or {}).get("utilization")
+            q_str = f"5h={round(h5 * 100)}%" if isinstance(h5, (int, float)) else "5h=-  "
+            me = f"{m.get('model', '?')}-{m.get('effort', '?')}"
+            print(
+                f"{m['id']:<14} {m['_display_status']:<8} {me:<16} {m.get('mode', '?'):<5} "
+                f"turns={m.get('turns', 0):<3} {q_str:<7} ref≈${m.get('cost_usd', 0):.3f}  "
+                f"{age // 60}m ago  {m.get('cwd', '')}"
+            )
+        return
+
+    meta = load_meta(args.id)
+    st = meta.get("status", "new")
+    if st in ("starting", "running") and not is_session_active(meta):
+        st = "dead"
+
+    log = STATE_DIR / meta["id"] / "stream.jsonl"
+    lines = []
+    latest_text = ""
+    steps = 0
+    if log.exists():
+        for raw in log.read_text().splitlines():
+            try:
+                ev = json.loads(raw)
+            except ValueError:
+                continue
+            etype = ev.get("type")
+            if etype == "ccw_turn":
+                kind = "follow-up" if ev.get("resume") else "task"
+                lines.append(f"── {kind}: {ev.get('prompt', '')[:100]!r}")
+            elif etype == "assistant":
+                msg = ev.get("message") or {}
+                for block in msg.get("content") or []:
+                    if not isinstance(block, dict):
+                        continue
+                    if block.get("type") == "tool_use":
+                        steps += 1
+                        lines.append(describe_tool_input(block.get("name", "?"), block.get("input"), meta.get("cwd", "")))
+                    elif block.get("type") == "text" and block.get("text"):
+                        latest_text = block["text"]
+            elif etype == "system" and ev.get("subtype") == "permission_denied":
+                lines.append(f"✗ denied: {ev.get('tool_name', '?')}")
+
+    print(
+        f"[ccw] id={meta['id']} status={st} model={meta.get('model')}-{meta.get('effort')} "
+        f"mode={meta.get('mode')} turns={meta.get('turns', 0)} tool steps={steps} "
+        f"ref≈${meta.get('cost_usd', 0):.3f} cwd={meta.get('cwd')}"
+    )
+    for item in lines[-args.n:]:
+        print(f"  {item}")
+    if latest_text:
+        snippet = latest_text.strip()[:400].replace("\n", " ")
+        print(f"[ccw] latest text: {snippet}")
+
+
+def cmd_result(args):
+    meta = load_meta(args.id)
+    p = STATE_DIR / meta["id"] / "result.md"
+    print(p.read_text() if p.exists() else "(no result yet)")
+
+
+def cmd_stop(args):
+    meta = load_meta(args.id)
+    pid = meta.get("pid")
+    lpid = meta.get("launcher_pid")
+    if not is_session_active(meta):
+        die(f"{meta['id']} is not running")
+
+    if alive(pid):
+        for sig, wait in ((signal.SIGINT, 3), (signal.SIGTERM, 3), (signal.SIGKILL, 2)):
+            try:
+                os.killpg(pid, sig)
+            except OSError:
+                break
+            for _ in range(wait * 10):
+                if not alive(pid):
+                    break
+                time.sleep(0.1)
+            if not alive(pid):
+                break
+
+    if alive(lpid) and lpid != os.getpid():
+        for _ in range(20):
+            if not alive(lpid):
+                break
+            time.sleep(0.1)
+
+    latest = load_meta(meta["id"])
+    if latest.get("status") in ("starting", "running"):
+        latest["status"] = "stopped"
+        latest["pid"] = None
+        latest["launcher_pid"] = None
+        latest["updated"] = time.time()
+        save_meta(latest)
+
+    print(f"[ccw] stopped {meta['id']} — continue with: ccw resume {meta['id']} \"...\"")
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="ccw",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    r = sub.add_parser("run", help="start a new session")
+    r.add_argument("-m", "--model", default="sonnet", help="opus, sonnet, haiku, or full model name (default: sonnet)")
+    r.add_argument("-e", "--effort", choices=EFFORTS)
+    r.add_argument("--mode", choices=("chat", "work"))
+    r.add_argument("-n", "--name", help="short label used in the session id")
+    r.add_argument("-C", "--cwd", default=".")
+    r.add_argument("--allow", action="append", default=[], help="extra allow rule, e.g. 'Bash(npm install:*)'")
+    r.add_argument("--deny", action="append", default=[], help="extra deny rule, e.g. 'Bash(curl:*)'")
+    r.add_argument("--no-strict-mcp", action="store_true", help="allow user/remote MCP servers instead of disabling them")
+    r.add_argument("-f", "--file")
+    r.add_argument("prompt", nargs="?")
+    r.set_defaults(fn=cmd_run)
+
+    s = sub.add_parser("resume", help="send a follow-up to a session")
+    s.add_argument("id")
+    s.add_argument("-e", "--effort", choices=EFFORTS)
+    s.add_argument("--allow", action="append", default=[])
+    s.add_argument("--deny", action="append", default=[])
+    s.add_argument("-f", "--file")
+    s.add_argument("prompt", nargs="?")
+    s.set_defaults(fn=cmd_resume)
+
+    st = sub.add_parser("status", help="list sessions or show one session's activity")
+    st.add_argument("id", nargs="?")
+    st.add_argument("-n", type=int, default=10)
+    st.set_defaults(fn=cmd_status)
+
+    rs = sub.add_parser("result", help="print a session's last final report")
+    rs.add_argument("id")
+    rs.set_defaults(fn=cmd_result)
+
+    sp = sub.add_parser("stop", help="interrupt a running session")
+    sp.add_argument("id")
+    sp.set_defaults(fn=cmd_stop)
+
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
