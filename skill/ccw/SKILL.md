@@ -18,8 +18,8 @@ namespace using the user's local `claude.ai` OAuth subscription. Never run `ANTH
 | Model | Role | Defaults |
 |---|---|---|
 | `-m opus` | brainstorming / review partner | effort `high`, mode `chat`: read files, search, web search, read-only Bash (`ls`, `cat`, `grep`, `rg`, `find`, `git log/show/diff/status/...`); writes and other commands denied |
-| `-m sonnet` (default) | implementation worker | effort `medium`, mode `work`: edits + shell (`acceptEdits`), with `git push`, `git reset --hard`, `git clean`, `git checkout --`, `rm -rf`, `sudo`, `gh pr merge`, `gh repo delete` denied |
-| `-m haiku` | lightweight / fast worker | effort `high`, mode `work` |
+| `-m haiku` (default) | implementation worker | effort `high`, mode `work`: edits + shell (`acceptEdits`), with `git push`, `git reset --hard`, `git clean`, `git checkout --`, `rm -rf`, `sudo`, `gh pr merge`, `gh repo delete` denied |
+| `-m sonnet` | heavier implementation worker | effort `medium`, mode `work` |
 
 Override with `-e low|medium|high|xhigh|max` and `--mode chat|work`. Custom model IDs/aliases are also accepted.
 
@@ -27,7 +27,7 @@ Override with `-e low|medium|high|xhigh|max` and `--mode chat|work`. Custom mode
 
 ```bash
 ccw run -m opus -n idea -f /path/to/brief.md          # new session; prompt from arg, -f FILE, or - (stdin)
-ccw run -m sonnet -n task "Implement plans/PLAN.md"   # default model=sonnet, mode=work
+ccw run -n task "Implement plans/PLAN.md"             # default model=haiku, effort=high, mode=work
 ccw resume <id> "follow-up message"                   # same session, context kept
 ccw resume <id> --allow 'Bash(npm install:*)' "..."   # re-run after policy denial with an extra allow rule
 ccw status                                            # list sessions (status, turns, 5h quota, ref cost)
@@ -63,10 +63,10 @@ ccw stop <id>                                         # interrupt; continue late
 3. Use the `[ccw] report file:` path directly when relaying or posting Opus's reply without retyping it.
 4. Send follow-up rounds with `ccw resume <id> -f round2.md`. Start a fresh session for a new topic.
 
-## Worker Flow with Sonnet / Haiku
+## Worker Flow with Haiku / Sonnet
 
 1. Write a clear contract (scope, target files, acceptance checks, what not to touch).
-2. Launch `ccw run -m sonnet -n <task> "Implement ..."` in the background (`BypassSandbox: true`, `WaitMsBeforeAsync: 500`).
+2. Launch `ccw run -n <task> "Implement ..."` in the background (`BypassSandbox: true`, `WaitMsBeforeAsync: 500`) — defaults to `haiku`, `effort=high` (pass `-e xhigh` or `-m sonnet` when needed).
 3. When notified of completion, verify directly (`git diff --stat`, run tests yourself) rather than
    trusting the report alone.
 4. Send fixes to the same session with `ccw resume <id> "test X failed because ...; fix it"`.

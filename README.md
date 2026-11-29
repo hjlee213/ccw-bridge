@@ -9,7 +9,7 @@ gets the final report back when the session exits.
 
 ```text
 Antigravity session (orchestrator)
-  └─ run_command (BypassSandbox: true, background): ccw run -m sonnet -n task "..."
+  └─ run_command (BypassSandbox: true, background): ccw run -n task "..."
        └─ bwrap namespace: ~/.ssh hidden, own PID namespace, scrubbed env
             └─ claude -p --output-format stream-json --verbose
                  --model <model> --effort <effort>
@@ -52,8 +52,8 @@ in a repo or worktree you can inspect and reset.
 | `ccw run -m` | Role | Default effort | Default mode |
 |---|---|---|---|
 | `opus` | brainstorming / review partner | `high` | `chat` |
-| `sonnet` (default) | implementation worker | `medium` | `work` |
-| `haiku` | lightweight / fast worker | `high` | `work` |
+| `haiku` (default) | implementation worker | `high` | `work` |
+| `sonnet` | heavier implementation worker | `medium` | `work` |
 
 Override with `-e low|medium|high|xhigh|max` and `--mode chat|work`. Custom model names or aliases
 are passed straight to `claude --model` (default effort `medium`, mode `work`).
@@ -92,12 +92,12 @@ removes the symlinks (`--purge` also deletes `~/.local/state/ccw`; `~/.claude` i
 ```bash
 ccw run -m opus -n design -f brief.md                # new session (prompt: arg, -f FILE, or - for stdin)
 ccw resume design-1a2b "Here's my counterpoint: ..." # follow-up, same context
-ccw run -m sonnet "Implement plans/PLAN.md; run tests"
-ccw resume son-3c4d --allow 'Bash(npm install:*)' "allowed now, continue"
+ccw run "Implement plans/PLAN.md; run tests"
+ccw resume hai-3c4d --allow 'Bash(npm install:*)' "allowed now, continue"
 ccw status            # list sessions with status, 5h quota, and reference cost
-ccw status son-3c4d   # recent tool calls and latest text
-ccw result son-3c4d   # print the final report again
-ccw stop son-3c4d     # interrupt; continue later with resume
+ccw status hai-3c4d   # recent tool calls and latest text
+ccw result hai-3c4d   # print the final report again
+ccw stop hai-3c4d     # interrupt; continue later with resume
 ```
 
 Exit codes:

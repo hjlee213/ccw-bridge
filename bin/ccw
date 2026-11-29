@@ -15,7 +15,7 @@ OAuth subscription (never ANTHROPIC_API_KEY, never --bare, never bypassPermissio
 
 Defaults: opus   -> effort high,   mode chat (read files + read-only shell commands, web search)
           sonnet -> effort medium, mode work (edits + shell, minus a deny list)
-          haiku  -> effort high,   mode work
+          haiku (default) -> effort high, mode work
 Rules use Claude syntax (Bash(npm install:*), Edit(path), Write(path));
 agy/gem-style command(npm install) / write_file(path) / read_file(path) are converted.
 """
@@ -816,7 +816,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     r = sub.add_parser("run", help="start a new session")
-    r.add_argument("-m", "--model", default="sonnet", help="opus, sonnet, haiku, or full model name (default: sonnet)")
+    r.add_argument("-m", "--model", default="haiku", help="haiku, sonnet, opus, or full model name (default: haiku)")
     r.add_argument("-e", "--effort", choices=EFFORTS)
     r.add_argument("--mode", choices=("chat", "work"))
     r.add_argument("-n", "--name", help="short label used in the session id")
