@@ -1,10 +1,12 @@
 ---
 name: ccw
 description: >-
-  Delegate brainstorming, code review, or implementation work to Claude Code (Opus, Sonnet, Haiku)
-  through the local `ccw` CLI bridge on the user's Claude subscription (no API billing). Activate
-  ONLY when the user explicitly asks to use `ccw` or Claude (`Opus`, `Sonnet`, `Haiku`); leave
-  Antigravity's normal execution flow untouched otherwise. Covers `ccw run/resume/status/result/stop`,
+  Delegate coding, refactoring, test-fix loops, or brainstorming/review work to Claude Code
+  (Haiku, Sonnet, Opus) through the local `ccw` CLI bridge on the user's Claude subscription
+  (no API billing). Use automatically for high-I/O coding/editing/test-fix tasks (multi-file
+  edits, substantial code generation, iterative test-fix loops) or when the user explicitly
+  asks to use `ccw` or Claude (`Opus`, `Sonnet`, `Haiku`). Skip for small one-off edits already
+  in context or post-worker verification. Covers `ccw run/resume/status/result/stop`,
   Antigravity background execution (`BypassSandbox: true`, `WaitMsBeforeAsync: 500`), and the
   brainstorming and worker-contract workflows.
 ---
@@ -26,9 +28,9 @@ Override with `-e low|medium|high|xhigh|max` and `--mode chat|work`. Custom mode
 
 ## When to call `ccw`
 
-Use `ccw` only when the user explicitly requests `ccw` or Claude (`Opus`/`Sonnet`/`Haiku`):
+Delegate to `ccw` either automatically for high-volume implementation work or when the user explicitly requests `ccw` or Claude (`Opus`/`Sonnet`/`Haiku`):
 
-- **Delegate to `ccw` (default `haiku`, `effort=high`; use `-e xhigh` for harder coding tasks)** when the coding or write-test-fix iteration volume clearly outweighs a fresh session's ~20k-token cold start and handoff overhead (e.g., plan/contract implementation, substantial code generation or refactoring, iterative test-fix loops, parallel independent tasks, or follow-up fixes on an existing warm `ccw` session via `ccw resume`).
+- **Delegate to `ccw` (default `haiku`, `effort=high`; use `-e xhigh` for harder coding tasks)** when the coding or write-test-fix iteration volume clearly outweighs a fresh session's ~20k-token cold start and handoff overhead (e.g., plan/contract implementation, multi-file edits, substantial code generation or refactoring, iterative test-fix loops, parallel independent tasks, follow-up fixes on an existing warm `ccw` session via `ccw resume`, or when explicitly requested).
 - **Skip spinning up a new `ccw` session (leave to Antigravity's normal execution flow)** when handing off context and verifying a new worker would cost more than handling the step directly in the normal flow (e.g., quick edits already in context, or post-worker `git diff` and test verification).
 - **`-m opus`**: use only when the user explicitly asks to brainstorm, debate, or review with Opus.
 

@@ -7,6 +7,8 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="$HOME/.local/bin"
 SKILL_DIR="$HOME/.gemini/config/skills/ccw"
+RULE_DIR="$HOME/.gemini/config/rules"
+INSTALL_RULE=1
 
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 die() { printf 'install: %s\n' "$*" >&2; exit 1; }
@@ -16,11 +18,12 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --pc)     TARGET="pc" ;;
         --termux) TARGET="termux" ;;
+        --no-rule) INSTALL_RULE=0 ;;
         -h|--help)
-            echo "Usage: $0 [--pc | --termux]"
+            echo "Usage: $0 [--pc | --termux] [--no-rule]"
             exit 0
             ;;
-        *) die "unknown option: $1 (expected --pc or --termux)" ;;
+        *) die "unknown option: $1 (expected --pc, --termux, or --no-rule)" ;;
     esac
     shift
 done
@@ -125,6 +128,9 @@ else
     link "$REPO/bin/ccw" "$BIN_DIR/ccw"
 fi
 link "$REPO/skill/ccw/SKILL.md" "$SKILL_DIR/SKILL.md"
+if [ "$INSTALL_RULE" -eq 1 ]; then
+    link "$REPO/rules/ccw.md" "$RULE_DIR/ccw.md"
+fi
 
 case ":$PATH:" in
     *":$BIN_DIR:"*) ;;

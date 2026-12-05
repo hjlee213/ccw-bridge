@@ -106,9 +106,10 @@ git clone <this repo> ~/Project/ccw-bridge && cd ~/Project/ccw-bridge
 
 `install-pc.sh` symlinks `bin/ccw` to `~/.local/bin/ccw`; `install-termux.sh` writes a thin Termux
 shebang wrapper in `~/.local/bin/ccw` pointing at `bin/ccw`. Both symlink `skill/ccw/SKILL.md` to
-`~/.gemini/config/skills/ccw/SKILL.md`, so `git pull` updates everything in place. `./uninstall.sh`
-removes the installed links/wrapper (`--purge` also deletes `~/.local/state/ccw`; `~/.claude` is
-never touched).
+`~/.gemini/config/skills/ccw/SKILL.md` and `rules/ccw.md` to `~/.gemini/config/rules/ccw.md` (pass
+`--no-rule` to skip the always-on delegation rule), so `git pull` updates everything in place.
+`./uninstall.sh` removes the installed links/wrapper (`--purge` also deletes `~/.local/state/ccw`;
+`~/.claude` is never touched).
 
 ## Use
 
@@ -136,7 +137,8 @@ Exit codes:
 ```text
 bin/ccw               CLI (Python, stdlib only): sessions, bwrap/direct launch, stream-json parser
 skill/ccw/SKILL.md    Antigravity skill: when/how the orchestrator delegates via ccw
-install.sh            Shared installer (auto-detects Linux PC vs Termux; supports --pc / --termux)
+rules/ccw.md          Antigravity always-on rule: auto-delegate high-I/O coding/test loops to ccw
+install.sh            Shared installer (auto-detects Linux PC vs Termux; supports --pc / --termux / --no-rule)
 install-pc.sh         Linux PC installer (requires working bwrap namespaces)
 install-termux.sh     Termux installer (direct fallback, Termux shebang wrapper)
 uninstall.sh          Removes installed links/wrapper (--purge also clears ~/.local/state/ccw)

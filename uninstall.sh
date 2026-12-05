@@ -12,6 +12,9 @@ SKILL_LINK="$HOME/.gemini/config/skills/ccw/SKILL.md"
 [ -L "$SKILL_LINK" ] && rm -f "$SKILL_LINK"
 rmdir "$HOME/.gemini/config/skills/ccw" 2>/dev/null || true
 
+RULE_LINK="$HOME/.gemini/config/rules/ccw.md"
+[ -L "$RULE_LINK" ] && rm -f "$RULE_LINK"
+
 if [ "${1:-}" = "--purge" ]; then
     rm -rf "$HOME/.local/state/ccw"
     echo "removed installed links and purged ~/.local/state/ccw"
