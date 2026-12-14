@@ -1,12 +1,14 @@
 ---
 name: ccw
 description: >-
-  Delegate coding, refactoring, test-fix loops, or brainstorming/review work to Claude Code
-  (Haiku, Sonnet, Opus) through the local `ccw` CLI bridge on the user's Claude subscription
-  (no API billing). Use automatically for high-I/O coding/editing/test-fix tasks (multi-file
-  edits, substantial code generation, iterative test-fix loops) or when the user explicitly
-  asks to use `ccw` or Claude (`Opus`, `Sonnet`, `Haiku`). Skip for small one-off edits already
-  in context or post-worker verification. Covers `ccw run/resume/status/result/stop`,
+  Delegate coding, refactoring, test-fix loops, multi-step runtime debugging, system/log/binary
+  investigation, diagnostic probe scripts, or brainstorming/review work to Claude Code (Haiku,
+  Sonnet, Opus) through the local `ccw` CLI bridge on the user's Claude subscription (no API
+  billing). Use automatically for high-I/O coding/editing/test-fix tasks (multi-file edits,
+  substantial code generation, iterative test-fix loops), multi-step debugging/investigation
+  (>3-4 shell probes or >=30-line diagnostic scripts), or when the user explicitly asks to use
+  `ccw` or Claude (`Opus`, `Sonnet`, `Haiku`). Skip for small one-off edits already in context,
+  1-2 quick checks, or post-worker verification. Covers `ccw run/resume/status/result/stop`,
   Antigravity background execution (`BypassSandbox: true`, `WaitMsBeforeAsync: 500`), and the
   brainstorming and worker-contract workflows.
 ---
@@ -28,10 +30,13 @@ Override with `-e low|medium|high|xhigh|max` and `--mode chat|work`. Custom mode
 
 ## When to call `ccw`
 
-Delegate to `ccw` either automatically for high-volume implementation work or when the user explicitly requests `ccw` or Claude (`Opus`/`Sonnet`/`Haiku`):
+Delegate to `ccw` either automatically for high-volume implementation, debugging, or investigation work, or when the user explicitly requests `ccw` or Claude (`Opus`/`Sonnet`/`Haiku`):
 
-- **Delegate to `ccw` (default `haiku`, `effort=high`; use `-e xhigh` for harder coding tasks)** when the coding or write-test-fix iteration volume clearly outweighs a fresh session's ~20k-token cold start and handoff overhead (e.g., plan/contract implementation, multi-file edits, substantial code generation or refactoring, iterative test-fix loops, parallel independent tasks, follow-up fixes on an existing warm `ccw` session via `ccw resume`, or when explicitly requested).
-- **Skip spinning up a new `ccw` session (leave to Antigravity's normal execution flow)** when handing off context and verifying a new worker would cost more than handling the step directly in the normal flow (e.g., quick edits already in context, or post-worker `git diff` and test verification).
+- **Delegate to `ccw` (default `haiku`, `effort=high`; use `-e xhigh` for harder coding tasks)** when the execution, debugging, or write-test-fix iteration volume clearly outweighs a fresh session's ~20k-token cold start and handoff overhead:
+  - **Implementation & testing:** plan/contract implementation, multi-file edits, substantial code generation or refactoring, iterative test-fix loops, parallel independent tasks, or follow-up fixes on an existing warm `ccw` session via `ccw resume`.
+  - **Runtime debugging & investigation:** multi-step runtime debugging, system/log/binary investigation, and writing or iterating on diagnostic probe scripts.
+  - **Incremental-creep cutoff:** if an open-ended investigation crosses **3–4 shell probes** or needs a **30+ line diagnostic/probe script** (or repeated trial-and-error cycles), stop escalating in the main context and immediately branch to a `ccw` `haiku` worker with the facts already observed.
+- **Skip spinning up a new `ccw` session (leave to Antigravity's normal execution flow)** when handing off context and verifying a new worker would cost more than handling the step directly in the normal flow (e.g., quick edits already in context, 1–2 quick read-only checks, or post-worker `git diff` and test verification).
 - **`-m opus`**: use only when the user explicitly asks to brainstorm, debate, or review with Opus.
 
 ## Commands
@@ -76,7 +81,7 @@ ccw stop <id>                                         # interrupt; continue late
 
 ## Worker Flow with Haiku / Sonnet
 
-1. Write a clear contract (scope, target files, acceptance checks, what not to touch).
+1. Write a clear contract (scope, target files, acceptance checks, what not to touch — or for debugging/probing: symptom, findings so far, exact logs/binaries/paths to inspect, and expected report).
 2. Launch `ccw run -n <task> "Implement ..."` in the background (`BypassSandbox: true`, `WaitMsBeforeAsync: 500`) — defaults to `haiku`, `effort=high` (pass `-e xhigh` or `-m sonnet` when needed).
 3. When notified of completion, verify directly (`git diff --stat`, run tests yourself) rather than
    trusting the report alone.

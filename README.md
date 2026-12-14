@@ -137,7 +137,7 @@ Exit codes:
 ```text
 bin/ccw               CLI (Python, stdlib only): sessions, bwrap/direct launch, stream-json parser
 skill/ccw/SKILL.md    Antigravity skill: when/how the orchestrator delegates via ccw
-rules/ccw.md          Antigravity always-on rule: auto-delegate high-I/O coding/test loops to ccw
+rules/ccw.md          Antigravity always-on rule: auto-delegate high-I/O coding/test/debugging loops to ccw
 install.sh            Shared installer (auto-detects Linux PC vs Termux; supports --pc / --termux / --no-rule)
 install-pc.sh         Linux PC installer (requires working bwrap namespaces)
 install-termux.sh     Termux installer (direct fallback, Termux shebang wrapper)
