@@ -7,6 +7,9 @@ CCW_BIN="$HOME/.local/bin/ccw"
 if [ -L "$CCW_BIN" ] || grep -q '^# ccw-bridge termux wrapper' "$CCW_BIN" 2>/dev/null; then
     rm -f "$CCW_BIN"
 fi
+if [ -L /usr/local/bin/ccw ] && [ "$(readlink /usr/local/bin/ccw 2>/dev/null || true)" = "$CCW_BIN" ]; then
+    rm -f /usr/local/bin/ccw
+fi
 
 SKILL_LINK="$HOME/.gemini/config/skills/ccw/SKILL.md"
 [ -L "$SKILL_LINK" ] && rm -f "$SKILL_LINK"

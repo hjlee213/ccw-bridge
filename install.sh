@@ -132,9 +132,19 @@ if [ "$INSTALL_RULE" -eq 1 ]; then
     link "$REPO/rules/ccw.md" "$RULE_DIR/ccw.md"
 fi
 
+if [ -d /usr/local/bin ] && [ -w /usr/local/bin ] && { [ ! -e /usr/local/bin/ccw ] || [ -L /usr/local/bin/ccw ]; }; then
+    ln -sfn "$BIN_DIR/ccw" /usr/local/bin/ccw
+fi
+
 case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
-    *) say "note: add $BIN_DIR to PATH so 'ccw' is found" ;;
+    *)
+        if [ -L /usr/local/bin/ccw ]; then
+            say "linked /usr/local/bin/ccw -> $BIN_DIR/ccw"
+        else
+            say "note: add $BIN_DIR to PATH so 'ccw' is found"
+        fi
+        ;;
 esac
 
 AUTH_OUT="$("$CLAUDE_BIN" auth status 2>/dev/null || true)"

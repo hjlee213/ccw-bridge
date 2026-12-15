@@ -133,6 +133,7 @@ def is_termux():
         bool(os.environ.get("TERMUX_VERSION"))
         or "/com.termux/" in os.environ.get("PREFIX", "")
         or "/com.termux/" in sys.executable
+        or Path("/data/data/com.termux/files/usr").is_dir()
     )
 
 
