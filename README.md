@@ -114,20 +114,25 @@ shebang wrapper in `~/.local/bin/ccw` pointing at `bin/ccw`. Both symlink `skill
 ## Use
 
 ```bash
-ccw run -m opus -n design -f brief.md                # new session (prompt: arg, -f FILE, or - for stdin)
-ccw resume design-1a2b "Here's my counterpoint: ..." # follow-up, same context
-ccw run "Implement plans/PLAN.md; run tests"
-ccw resume hai-3c4d --allow 'Bash(npm install:*)' "allowed now, continue"
+ccw run -m opus -n design -f brief.md                         # new session (prompt: arg, -f FILE, or - for stdin)
+ccw resume design-1a2b "Here's my counterpoint: ..."          # follow-up, same context
+ccw run --verify "pytest -q" "Implement plans/PLAN.md"        # runs deterministic verify + git diff summary on completion
+ccw resume hai-3c4d --allow 'Bash(npm install:*)' "continue"  # re-runs stored --verify (pass --no-verify to skip)
 ccw status            # list sessions with status, 5h quota, and reference cost
 ccw status hai-3c4d   # recent tool calls and latest text
-ccw result hai-3c4d   # print the final report again
+ccw result hai-3c4d   # print the full final report again
 ccw stop hai-3c4d     # interrupt; continue later with resume
 ```
 
+Completion header and stdout capping:
+
+- In `work` mode, `ccw` snapshots the git working tree before the run (tracking pre-existing dirty files and new untracked files) and prints `[ccw] diff:` (before running `--verify`), `[ccw] verify:` (`PASS` / `FAIL` / `TIMEOUT`, saving full output to `verify.log` and printing the ANSI-stripped tail on failure), and `[ccw] verdict:` (`ACCEPT` / `REVIEW` / `RESUME`).
+- Full worker reports are always written to `~/.local/state/ccw/<id>/result.md`. Stdout output is capped at `4000` chars by default (section-aware truncation for structured worker reports, head+tail fallback otherwise) to prevent orchestrator context bloat; override with `--full` or `CCW_STDOUT_MAX=0` (or read `result.md` / run `ccw result <id>`).
+
 Exit codes:
 
-- `0`: completed (`status=done`). Header reports 5h/7d subscription window utilization, `overage`
-  flag, reference cost, token breakdown, any `permission_denials`, and report file path.
+- `0`: worker completed (`status=done`; `--verify` result is reported in the header so background orchestration flows still complete cleanly). Header reports 5h/7d subscription window utilization, `overage`
+  flag, reference cost, token breakdown, any `permission_denials`, `diff`, `verify`, `verdict`, and report file path.
 - `1`: stopped (`status=stopped`), error (`status=error`), or concurrency limit reached.
 - `2`: authentication failure (`status=auth`) — run `claude auth login`, then `ccw resume <id>`.
 - `3`: subscription usage limit (`status=quota`) — prints reset time, then `ccw resume <id>` later.

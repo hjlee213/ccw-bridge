@@ -8,8 +8,11 @@ subscription (never ANTHROPIC_API_KEY, never --bare, never bypassPermissions).
   ccw run    [-m opus|sonnet|haiku|MODEL] [-e low|medium|high|xhigh|max]
              [--mode chat|work] [-n NAME] [-C DIR] [--no-bwrap]
              [--allow RULE ...] [--deny RULE ...] [--no-strict-mcp]
+             [--verify CMD] [--verify-timeout SEC] [--full]
              (PROMPT | -f FILE | -)
-  ccw resume ID [-e ...] [--no-bwrap] [--allow RULE ...] [--deny RULE ...] (MESSAGE | -f FILE | -)
+  ccw resume ID [-e ...] [--no-bwrap] [--allow RULE ...] [--deny RULE ...]
+             [--verify CMD | --no-verify] [--verify-timeout SEC] [--full]
+             (MESSAGE | -f FILE | -)
   ccw status [ID] [-n N]        list sessions, or recent activity of one session
   ccw result ID                 print the last final report again
   ccw stop ID                   interrupt a running session (resume it later)
@@ -25,8 +28,10 @@ import argparse
 import ctypes
 import ctypes.util
 import fcntl
+import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -44,6 +49,11 @@ DEFAULT_EFFORT = {"opus": "high", "sonnet": "medium", "haiku": "high"}
 DEFAULT_MODE = {"opus": "chat", "sonnet": "work", "haiku": "work"}
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 DEFAULT_MAX_CONCURRENT = 2
+DEFAULT_STDOUT_MAX = 4000
+DEFAULT_VERIFY_TIMEOUT = 300
+DIFF_MAX_FILES = 15
+VERIFY_TAIL_LINES = 40
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
 CHAT_COMMANDS = [
     "ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "tree", "file", "stat",
@@ -69,22 +79,30 @@ WORK_DENY = [
 ]
 
 CHAT_ROLE = (
-    "You are Claude ({model}), a brainstorming and review partner for Antigravity (Gemini), "
+    "You are Claude ({model}), a brainstorming, exploration, and review partner for Antigravity (Gemini), "
     "who is orchestrating this work and will relay your replies. Think independently: challenge "
     "assumptions, point out risks and missing options, and say plainly when you disagree. "
     "You may read files, search, and run read-only commands (ls, cat, grep, git log/diff/show, ...) "
     "in the working directory for context, but do not modify anything. Write/edit tools and other "
-    "commands are denied by policy. Keep replies focused and skimmable; end with your concrete "
-    "recommendation or the open questions you want Antigravity to answer."
+    "commands are denied by policy. Keep replies focused and skimmable using concise bullets "
+    "(cite file:line for code findings); end with your concrete recommendation or the open "
+    "questions you want Antigravity to answer."
 )
 WORK_ROLE = (
     "You are Claude ({model}), a worker session delegated a task by Antigravity (Gemini), who "
     "orchestrates the project. Follow the task/contract you are given; if it is ambiguous, make "
-    "the most reasonable choice and note it. You run unattended: nobody can answer questions "
+    "the minimal reasonable choice and note it. You run unattended: nobody can answer questions "
     "mid-task, and some tool calls may be denied by policy (do not retry a denied call; work "
     "around it or report it). Do not commit, push, or rewrite git history unless told to. "
-    "Finish with a short report: what you did, files changed, how you verified it (tests run "
-    "and results), and anything left open or blocked."
+    "Stay within the requested scope; if blocked after a few attempts, stop and report instead "
+    "of improvising broadly. Finish with a concise structured bullet report using these headings "
+    "(no process narration, no restating the task, no large code dumps):\n"
+    "- STATUS: DONE | PARTIAL | BLOCKED\n"
+    "- SUMMARY: what changed and why\n"
+    "- FILES: changed paths and a brief note per file\n"
+    "- VERIFIED: exact command -> result (or NOT RUN: reason)\n"
+    "- DECISIONS: choices/assumptions made (omit if none)\n"
+    "- RISKS/OPEN: anything unverified, skipped, or blocked (omit if none)"
 )
 
 DROP_ENV_EXACT = {
@@ -589,7 +607,449 @@ def format_quota_line(rate_limit_info, run_cost):
     return f"[ccw] quota: {win_str} (subscription, overage={overage_str}) · ref≈${run_cost:.3f}"
 
 
-def run_session(meta, prompt, resume, role_prompt="", no_bwrap=False):
+def resolve_stdout_max(full=False):
+    if full:
+        return 0
+    raw = os.environ.get("CCW_STDOUT_MAX")
+    if raw is None or raw == "":
+        return DEFAULT_STDOUT_MAX
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        die(f"invalid CCW_STDOUT_MAX={raw!r} (expected integer >= 0)")
+
+
+def strip_ansi(text):
+    return ANSI_RE.sub("", text or "")
+
+
+def parse_worker_status(text):
+    if not text:
+        return None
+    m = re.search(
+        r"(?im)^\s*(?:[-*#]+\s*)?(?:\*\*)?STATUS(?:\*\*)?\s*:\s*(?:\*\*)?(DONE|PARTIAL|BLOCKED)\b",
+        text,
+    )
+    return m.group(1).upper() if m else None
+
+
+_SECTION_HEADING_RE = re.compile(
+    r"(?i)^\s*(?:[-*#]+\s*)?(?:\*\*)?(STATUS|SUMMARY|FILES|VERIFIED|DECISIONS(?:/ASSUMPTIONS)?|RISKS(?:/OPEN)?|NEXT)(?:\*\*)?\s*:"
+)
+
+
+def _split_report_sections(text):
+    sections = []
+    cur_name = None
+    cur_lines = []
+    for line in text.splitlines():
+        m = _SECTION_HEADING_RE.match(line)
+        if m:
+            if cur_name is not None or cur_lines:
+                sections.append((cur_name, "\n".join(cur_lines)))
+            raw_name = m.group(1).upper()
+            if raw_name.startswith("DECISIONS"):
+                raw_name = "DECISIONS"
+            elif raw_name.startswith("RISKS"):
+                raw_name = "RISKS"
+            cur_name = raw_name
+            cur_lines = [line]
+        else:
+            cur_lines.append(line)
+    if cur_name is not None or cur_lines:
+        sections.append((cur_name, "\n".join(cur_lines)))
+    return sections
+
+
+def _trim_block(block, limit):
+    if len(block) <= limit:
+        return block
+    cut = block[:limit]
+    nl = cut.rfind("\n")
+    if nl > limit // 2:
+        cut = cut[:nl]
+    omitted = len(block.splitlines()) - len(cut.splitlines())
+    suffix = f" (+{omitted} lines omitted)" if omitted > 0 else " (...)"
+    return cut.rstrip() + suffix
+
+
+def format_stdout_report(text, report_path, max_chars):
+    if not text or max_chars <= 0 or len(text) <= max_chars:
+        return text, False
+
+    total_chars = len(text)
+    total_lines = len(text.splitlines())
+    marker_tail = f"\n[ccw] ... truncated ({total_chars} chars, {total_lines} lines) — full report: {report_path}"
+
+    sections = _split_report_sections(text)
+    named = [name for name, _ in sections if name]
+    if len(named) >= 2:
+        priority = ("STATUS", "SUMMARY", "FILES", "VERIFIED", "RISKS", "NEXT", "DECISIONS")
+        budgets = {
+            "STATUS": 200,
+            "SUMMARY": int(max_chars * 0.22),
+            "FILES": int(max_chars * 0.25),
+            "VERIFIED": int(max_chars * 0.22),
+            "RISKS": int(max_chars * 0.16),
+            "NEXT": int(max_chars * 0.12),
+            "DECISIONS": int(max_chars * 0.12),
+        }
+        by_name = {}
+        for name, body in sections:
+            if name:
+                by_name[name] = (by_name[name] + "\n" + body) if name in by_name else body
+        parts = []
+        used = 0
+        cap = max(400, max_chars - len(marker_tail))
+        for key in priority:
+            if key not in by_name:
+                continue
+            rem = cap - used
+            if rem < 80:
+                break
+            chunk = _trim_block(by_name[key].strip(), min(budgets[key], rem))
+            parts.append(chunk)
+            used += len(chunk) + 1
+        if parts:
+            return "\n".join(parts) + marker_tail, True
+
+    cap = max(400, max_chars - len(marker_tail) - 40)
+    head_len = int(cap * 0.62)
+    tail_len = cap - head_len
+    head = text[:head_len]
+    nl = head.rfind("\n")
+    if nl > head_len // 2:
+        head = head[:nl]
+    tail = text[-tail_len:] if tail_len > 0 else ""
+    nl_t = tail.find("\n")
+    if nl_t != -1 and nl_t < tail_len // 2:
+        tail = tail[nl_t + 1:]
+    mid = f"\n\n[ccw] ... omitted middle ({total_chars} chars, {total_lines} lines total) — full report: {report_path} ...\n\n"
+    return head.rstrip() + mid + tail.lstrip(), True
+
+
+# ---------------------------------------------------------------- git diff & verify
+
+def _git_run(cwd, args, timeout=10):
+    try:
+        res = subprocess.run(
+            ["git", "-C", cwd, *args],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+        return res.returncode, res.stdout, res.stderr
+    except (OSError, subprocess.TimeoutExpired):
+        return 1, "", ""
+
+
+def _file_fingerprint(cwd, rel_path):
+    p = Path(cwd) / rel_path
+    try:
+        st = p.lstat()
+    except OSError:
+        return None
+    if p.is_symlink():
+        try:
+            return ("link", os.readlink(p))
+        except OSError:
+            return ("link", None)
+    if p.is_dir():
+        return ("dir", st.st_mtime_ns)
+    if st.st_size > 5 * 1024 * 1024:
+        return ("big", st.st_size, st.st_mtime_ns)
+    try:
+        h = hashlib.sha256()
+        with open(p, "rb") as fp:
+            while True:
+                buf = fp.read(65536)
+                if not buf:
+                    break
+                h.update(buf)
+        return ("file", st.st_size, h.hexdigest())
+    except OSError:
+        return ("err", st.st_size, st.st_mtime_ns)
+
+
+def _git_porcelain_entries(cwd):
+    rc, out, _ = _git_run(cwd, ["status", "--porcelain", "-z", "-uall"])
+    if rc != 0:
+        return {}
+    entries = {}
+    tokens = out.split("\0")
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        i += 1
+        if len(tok) < 4:
+            continue
+        xy = tok[:2]
+        path = tok[3:]
+        if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
+            # Next token in porcelain -z is the original path; skip it.
+            if i < len(tokens):
+                i += 1
+        entries[path] = (xy, _file_fingerprint(cwd, path))
+    return entries
+
+
+def capture_git_baseline(cwd):
+    rc, out, _ = _git_run(cwd, ["rev-parse", "--is-inside-work-tree"])
+    if rc != 0 or out.strip() != "true":
+        return {"is_git": False}
+    rc_h, head_out, _ = _git_run(cwd, ["rev-parse", "--short", "HEAD"])
+    head = head_out.strip() if rc_h == 0 else None
+    entries = _git_porcelain_entries(cwd)
+    return {
+        "is_git": True,
+        "head": head,
+        "dirty": bool(entries),
+        "entries": entries,
+    }
+
+
+def _git_numstat_map(cwd, has_head):
+    args = ["diff", "--numstat", "HEAD"] if has_head else ["diff", "--numstat"]
+    rc, out, _ = _git_run(cwd, args)
+    stats = {}
+    if rc != 0:
+        return stats
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        ins_s, del_s, path = parts[0], parts[1], parts[-1]
+        if ins_s == "-" or del_s == "-":
+            stats[path] = ("bin", "bin")
+        else:
+            try:
+                stats[path] = (int(ins_s), int(del_s))
+            except ValueError:
+                pass
+    return stats
+
+
+def compute_git_diff_summary(cwd, baseline):
+    if not baseline or not baseline.get("is_git"):
+        return {
+            "is_git": False,
+            "summary": "n/a (not a git repo)",
+            "changed_files": [],
+            "file_lines": [],
+            "head_changed": False,
+        }
+
+    rc_h, head_out, _ = _git_run(cwd, ["rev-parse", "--short", "HEAD"])
+    after_head = head_out.strip() if rc_h == 0 else None
+    head_changed = after_head != baseline.get("head")
+
+    before_entries = baseline.get("entries") or {}
+    after_entries = _git_porcelain_entries(cwd)
+    numstat = _git_numstat_map(cwd, has_head=bool(after_head))
+
+    changed = []
+    for path in sorted(set(before_entries) | set(after_entries)):
+        b_val = before_entries.get(path)
+        a_val = after_entries.get(path)
+        if b_val == a_val:
+            continue
+        if a_val is None:
+            # Was dirty before, now clean/reverted
+            changed.append((path, "reverted", None))
+        else:
+            xy = a_val[0]
+            changed.append((path, xy, numstat.get(path)))
+
+    flags = []
+    if baseline.get("dirty"):
+        flags.append("base=dirty")
+    if head_changed:
+        flags.append(f"HEAD {baseline.get('head') or 'none'}->{after_head or 'none'}")
+    flag_str = f" [{', '.join(flags)}]" if flags else ""
+
+    if not changed:
+        return {
+            "is_git": True,
+            "summary": f"none{flag_str}",
+            "changed_files": [],
+            "file_lines": [],
+            "head_changed": head_changed,
+        }
+
+    total_ins = 0
+    total_del = 0
+    untracked_cnt = 0
+    file_lines = []
+    for path, xy, ns in changed:
+        if xy == "??":
+            untracked_cnt += 1
+            file_lines.append(f"?? {path} (new)")
+        elif xy == "reverted":
+            file_lines.append(f"   {path} (cleaned/reverted)")
+        else:
+            label = xy.strip() or "M"
+            if ns is None:
+                file_lines.append(f"{label:<2} {path}")
+            elif ns[0] == "bin":
+                file_lines.append(f"{label:<2} {path} (binary)")
+            else:
+                total_ins += ns[0]
+                total_del += ns[1]
+                file_lines.append(f"{label:<2} {path} (+{ns[0]}/-{ns[1]})")
+
+    parts = [f"{len(changed)} file{'s' if len(changed) != 1 else ''}"]
+    stat_bits = []
+    if total_ins or total_del:
+        stat_bits.append(f"+{total_ins}/-{total_del}")
+    if untracked_cnt:
+        stat_bits.append(f"{untracked_cnt} untracked")
+    if stat_bits:
+        parts.append(f"({', '.join(stat_bits)})")
+    summary = " ".join(parts) + flag_str
+
+    if len(file_lines) > DIFF_MAX_FILES:
+        extra = len(file_lines) - DIFF_MAX_FILES
+        file_lines = file_lines[:DIFF_MAX_FILES] + [f"... (+{extra} more files)"]
+
+    return {
+        "is_git": True,
+        "summary": summary,
+        "changed_files": [p for p, _, _ in changed],
+        "file_lines": file_lines,
+        "head_changed": head_changed,
+    }
+
+
+def _wrap_bwrap(cmd, cwd, bwrap_bin):
+    if not bwrap_bin:
+        return cmd
+    wrapped = [bwrap_bin, "--dev-bind", "/", "/"]
+    ssh_dir = HOME / ".ssh"
+    if ssh_dir.is_dir():
+        wrapped += ["--tmpfs", str(ssh_dir.resolve())]
+    wrapped += [
+        "--unshare-pid",
+        "--proc", "/proc",
+        "--die-with-parent",
+        "--chdir", cwd,
+        "--",
+        *cmd,
+    ]
+    return wrapped
+
+
+def run_verify(meta, cmd, timeout_sec, bwrap_bin=None):
+    shell_bin = shutil.which("bash") or shutil.which("sh") or "/bin/sh"
+    shell_args = [shell_bin, "-lc", cmd] if Path(shell_bin).name == "bash" else [shell_bin, "-c", cmd]
+    full_cmd = _wrap_bwrap(shell_args, meta["cwd"], bwrap_bin)
+
+    preexec = None
+    if not bwrap_bin:
+        prctl = _load_prctl()
+        if prctl:
+            def preexec():
+                try:
+                    prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+                except Exception:
+                    pass
+
+    started = time.time()
+    proc = subprocess.Popen(
+        full_cmd,
+        cwd=meta["cwd"],
+        env=session_env(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+        preexec_fn=preexec,
+    )
+
+    timed_out = False
+    try:
+        out, _ = proc.communicate(timeout=timeout_sec)
+        rc = proc.returncode
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            out, _ = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            out, _ = proc.communicate()
+        if exc.output and not out:
+            out = exc.output if isinstance(exc.output, str) else exc.output.decode("utf-8", errors="replace")
+        rc = -1
+
+    elapsed = round(time.time() - started, 1)
+    log_path = STATE_DIR / meta["id"] / "verify.log"
+    log_path.write_text(out or "")
+
+    clean = strip_ansi(out or "")
+    tail_lines = [ln for ln in clean.splitlines() if ln.strip()][-VERIFY_TAIL_LINES:]
+
+    if timed_out:
+        status = "TIMEOUT"
+        header = f"TIMEOUT ({timeout_sec}s) · {cmd} · log: {log_path}"
+    elif rc == 0:
+        status = "PASS"
+        header = f"PASS ({elapsed:.1f}s) · {cmd}"
+    else:
+        status = "FAIL"
+        header = f"FAIL (rc={rc}, {elapsed:.1f}s) · {cmd} · log: {log_path}"
+
+    return {
+        "status": status,
+        "rc": rc,
+        "secs": elapsed,
+        "cmd": cmd,
+        "log_path": str(log_path),
+        "tail": tail_lines,
+        "header": header,
+    }
+
+
+def compute_verdict(mode, term_reason, denials, worker_status, diff_info, verify_info):
+    if mode != "work":
+        return None
+    reasons = []
+    if denials:
+        reasons.append("policy denial")
+    if term_reason and term_reason != "completed":
+        reasons.append(f"finished early: {term_reason}")
+    if worker_status == "BLOCKED":
+        reasons.append("worker reported BLOCKED")
+    if verify_info and verify_info["status"] in ("FAIL", "TIMEOUT"):
+        if worker_status == "DONE":
+            reasons.append(f"verify {verify_info['status']} (MISMATCH: worker reported DONE)")
+        else:
+            reasons.append(f"verify {verify_info['status']}")
+    if reasons:
+        return f"RESUME ({'; '.join(reasons)})"
+
+    review_reasons = []
+    if worker_status == "PARTIAL":
+        review_reasons.append("worker reported PARTIAL")
+    if diff_info and diff_info.get("is_git") and not diff_info.get("changed_files") and not diff_info.get("head_changed"):
+        review_reasons.append("no file changes")
+    if verify_info is None:
+        review_reasons.append("no --verify")
+    if review_reasons:
+        return f"REVIEW ({'; '.join(review_reasons)})"
+
+    return "ACCEPT"
+
+
+def run_session(meta, prompt, resume, role_prompt="", no_bwrap=False, full_stdout=False, verify_cmd=None, verify_timeout=DEFAULT_VERIFY_TIMEOUT):
     find_claude()
     bwrap_bin, isolation = resolve_isolation(no_bwrap=no_bwrap)
     meta["isolation"] = isolation
@@ -601,6 +1061,8 @@ def run_session(meta, prompt, resume, role_prompt="", no_bwrap=False):
             "(no PID namespace or ~/.ssh masking)",
             file=sys.stderr,
         )
+
+    baseline = capture_git_baseline(meta["cwd"]) if meta["mode"] == "work" else None
 
     log_path = STATE_DIR / meta["id"] / "stream.jsonl"
     started = time.time()
@@ -662,11 +1124,18 @@ def run_session(meta, prompt, resume, role_prompt="", no_bwrap=False):
     text = result.get("result")
     if text is None or text == "":
         text = fallback_text
-    (STATE_DIR / meta["id"] / "result.md").write_text(text)
+    report_path = STATE_DIR / meta["id"] / "result.md"
+    report_path.write_text(text)
 
     turns_this = int(result.get("num_turns") or 1)
     meta["turns"] = int(meta.get("turns", 0)) + turns_this
     meta["status"] = "done"
+
+    # Snapshot git diff BEFORE running --verify so verify side effects do not pollute diff stats.
+    diff_info = compute_git_diff_summary(meta["cwd"], baseline) if meta["mode"] == "work" else None
+    verify_info = run_verify(meta, verify_cmd, verify_timeout, bwrap_bin=bwrap_bin) if verify_cmd else None
+    if verify_info:
+        meta["last_verify"] = {"status": verify_info["status"], "rc": verify_info["rc"], "cmd": verify_cmd}
     save_meta(meta)
 
     secs = int((result.get("duration_ms") or ((time.time() - started) * 1000)) / 1000)
@@ -701,10 +1170,28 @@ def run_session(meta, prompt, resume, role_prompt="", no_bwrap=False):
     if term_reason and term_reason != "completed":
         print(f"[ccw] finished early: {term_reason}")
 
+    if diff_info:
+        print(f"[ccw] diff: {diff_info['summary']}")
+        for fl in diff_info["file_lines"]:
+            print(f"[ccw]   {fl}")
+
+    if verify_info:
+        print(f"[ccw] verify: {verify_info['header']}")
+        if verify_info["status"] != "PASS" and verify_info["tail"]:
+            print("[ccw] verify tail:")
+            for ln in verify_info["tail"]:
+                print(f"  {ln}")
+
+    worker_status = parse_worker_status(text)
+    verdict = compute_verdict(meta["mode"], term_reason, denials, worker_status, diff_info, verify_info)
+    if verdict:
+        print(f"[ccw] verdict: {verdict}")
+
     print(f"[ccw] follow up: ccw resume {meta['id']} \"...\"")
-    print(f"[ccw] report file: {STATE_DIR / meta['id'] / 'result.md'}")
+    print(f"[ccw] report file: {report_path}")
     print("--- result ---")
-    print(text)
+    stdout_text, _ = format_stdout_report(text, report_path, resolve_stdout_max(full=full_stdout))
+    print(stdout_text)
 
 
 # ---------------------------------------------------------------- commands
@@ -720,6 +1207,9 @@ def cmd_run(args):
     while meta_path(sid).exists():
         sid = f"{args.name or model[:3]}-{secrets.token_hex(2)}"
 
+    verify_cmd = args.verify.strip() if args.verify else None
+    verify_timeout = args.verify_timeout
+
     meta = {
         "id": sid,
         "backend": "claude",
@@ -732,6 +1222,8 @@ def cmd_run(args):
         "claude_session_id": None,
         "allow": expand_rules(args.allow),
         "deny": expand_rules(args.deny),
+        "verify_cmd": verify_cmd,
+        "verify_timeout": verify_timeout,
         "created": time.time(),
         "updated": time.time(),
         "turns": 0,
@@ -741,9 +1233,23 @@ def cmd_run(args):
 
     role_template = CHAT_ROLE if mode == "chat" else WORK_ROLE
     role_prompt = role_template.format(model=model)
+    if verify_cmd and mode == "work":
+        role_prompt += (
+            f"\nAfter you finish, the wrapper will independently run `{verify_cmd}` to verify "
+            "your work; iterate until it passes."
+        )
     note = project_note(cwd)
     prompt = f"{note}{prompt_body}" if note else prompt_body
-    run_session(meta, prompt, resume=False, role_prompt=role_prompt, no_bwrap=args.no_bwrap)
+    run_session(
+        meta,
+        prompt,
+        resume=False,
+        role_prompt=role_prompt,
+        no_bwrap=args.no_bwrap,
+        full_stdout=args.full,
+        verify_cmd=verify_cmd,
+        verify_timeout=verify_timeout,
+    )
 
 
 def cmd_resume(args):
@@ -758,8 +1264,25 @@ def cmd_resume(args):
         meta["no_bwrap"] = True
     meta["allow"] = expand_rules(meta.get("allow", []) + args.allow)
     meta["deny"] = expand_rules(meta.get("deny", []) + args.deny)
+    if args.no_verify:
+        verify_cmd = None
+    elif args.verify:
+        verify_cmd = args.verify.strip()
+        meta["verify_cmd"] = verify_cmd
+    else:
+        verify_cmd = meta.get("verify_cmd")
+    verify_timeout = args.verify_timeout if args.verify_timeout is not None else int(meta.get("verify_timeout") or DEFAULT_VERIFY_TIMEOUT)
+    meta["verify_timeout"] = verify_timeout
     prompt = read_prompt(args)
-    run_session(meta, prompt, resume=True, no_bwrap=bool(meta.get("no_bwrap")))
+    run_session(
+        meta,
+        prompt,
+        resume=True,
+        no_bwrap=bool(meta.get("no_bwrap")),
+        full_stdout=args.full,
+        verify_cmd=verify_cmd,
+        verify_timeout=verify_timeout,
+    )
 
 
 def cmd_status(args):
@@ -904,6 +1427,9 @@ def main():
     r.add_argument("--deny", action="append", default=[], help="extra deny rule, e.g. 'Bash(curl:*)'")
     r.add_argument("--no-strict-mcp", action="store_true", help="allow user/remote MCP servers instead of disabling them")
     r.add_argument("--no-bwrap", action="store_true", help="run directly without bubblewrap namespace isolation")
+    r.add_argument("--verify", help="shell command run after the worker finishes to verify changes")
+    r.add_argument("--verify-timeout", type=int, default=DEFAULT_VERIFY_TIMEOUT, help="timeout in seconds for --verify (default: 300)")
+    r.add_argument("--full", action="store_true", help="print full worker report to stdout without truncation")
     r.add_argument("-f", "--file")
     r.add_argument("prompt", nargs="?")
     r.set_defaults(fn=cmd_run)
@@ -914,6 +1440,10 @@ def main():
     s.add_argument("--allow", action="append", default=[])
     s.add_argument("--deny", action="append", default=[])
     s.add_argument("--no-bwrap", action="store_true", help="run directly without bubblewrap namespace isolation")
+    s.add_argument("--verify", help="override stored verify command for this and subsequent turns")
+    s.add_argument("--no-verify", action="store_true", help="skip stored verify command for this turn")
+    s.add_argument("--verify-timeout", type=int, help="override verify timeout in seconds")
+    s.add_argument("--full", action="store_true", help="print full worker report to stdout without truncation")
     s.add_argument("-f", "--file")
     s.add_argument("prompt", nargs="?")
     s.set_defaults(fn=cmd_resume)

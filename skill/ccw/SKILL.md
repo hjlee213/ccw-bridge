@@ -34,22 +34,23 @@ Delegate to `ccw` either automatically for high-volume implementation, debugging
 
 - **Delegate to `ccw` (default `haiku`, `effort=high`; use `-e xhigh` for harder coding tasks)** when the execution, debugging, or write-test-fix iteration volume clearly outweighs a fresh session's ~20k-token cold start and handoff overhead:
   - **Implementation & testing:** plan/contract implementation, multi-file edits, substantial code generation or refactoring, iterative test-fix loops, parallel independent tasks, or follow-up fixes on an existing warm `ccw` session via `ccw resume`.
-  - **Runtime debugging & investigation:** multi-step runtime debugging, system/log/binary investigation, and writing or iterating on diagnostic probe scripts.
-  - **Incremental-creep cutoff:** if an open-ended investigation crosses **3–4 shell probes** or needs a **30+ line diagnostic/probe script** (or repeated trial-and-error cycles), stop escalating in the main context and immediately branch to a `ccw` `haiku` worker with the facts already observed.
-- **Skip spinning up a new `ccw` session (leave to Antigravity's normal execution flow)** when handing off context and verifying a new worker would cost more than handling the step directly in the normal flow (e.g., quick edits already in context, 1–2 quick read-only checks, or post-worker `git diff` and test verification).
+  - **Codebase exploration & runtime debugging:** multi-file exploration (prefer `ccw run --mode chat -n explore` or anchored `work` delegation over reading many files in the main Antigravity context—and do **not** fall back to weak `flash_lite` subagents), multi-step runtime debugging, system/log/binary investigation, and writing or iterating on diagnostic probe scripts.
+  - **Incremental-creep cutoff:** read at most 1–2 files in the main context to locate anchors. If exploration or investigation crosses **3–4 probes/reads** or needs a **30+ line diagnostic/probe script** (or repeated trial-and-error cycles), stop escalating in the main context and immediately branch to a `ccw` `haiku` worker with the facts already observed.
+- **Skip spinning up a new `ccw` session (leave to Antigravity's normal execution flow)** when handing off context and verifying a new worker would cost more than handling the step directly in the normal flow (e.g., quick edits already in context, or 1–2 quick read-only checks).
 - **`-m opus`**: use only when the user explicitly asks to brainstorm, debate, or review with Opus.
 
 ## Commands
 
 ```bash
-ccw run -m opus -n idea -f /path/to/brief.md          # new session; prompt from arg, -f FILE, or - (stdin)
-ccw run -n task "Implement plans/PLAN.md"             # default model=haiku, effort=high, mode=work
-ccw resume <id> "follow-up message"                   # same session, context kept
-ccw resume <id> --allow 'Bash(npm install:*)' "..."   # re-run after policy denial with an extra allow rule
-ccw status                                            # list sessions (status, turns, 5h quota, ref cost)
-ccw status <id>                                       # recent tool calls + latest text
-ccw result <id>                                       # print the last final report again
-ccw stop <id>                                         # interrupt; continue later with ccw resume
+ccw run -m opus -n idea -f /path/to/brief.md                   # new session; prompt from arg, -f FILE, or - (stdin)
+ccw run -n task --verify "pytest -q" "Implement plans/PLAN.md" # default model=haiku, effort=high, mode=work; runs verify after worker finishes
+ccw run --mode chat -n explore "Find where X happens (file:line)" # read-only Haiku exploration
+ccw resume <id> "follow-up message"                            # same session, context + stored --verify kept (pass --no-verify to skip)
+ccw resume <id> --allow 'Bash(npm install:*)' "..."            # re-run after policy denial with an extra allow rule
+ccw status                                                     # list sessions (status, turns, 5h quota, ref cost)
+ccw status <id>                                                # recent tool calls + latest text
+ccw result <id>                                                # print the full last final report
+ccw stop <id>                                                  # interrupt; continue later with ccw resume
 ```
 
 ## Antigravity Execution Rules
@@ -81,11 +82,18 @@ ccw stop <id>                                         # interrupt; continue late
 
 ## Worker Flow with Haiku / Sonnet
 
-1. Write a clear contract (scope, target files, acceptance checks, what not to touch — or for debugging/probing: symptom, findings so far, exact logs/binaries/paths to inspect, and expected report).
-2. Launch `ccw run -n <task> "Implement ..."` in the background (`BypassSandbox: true`, `WaitMsBeforeAsync: 500`) — defaults to `haiku`, `effort=high` (pass `-e xhigh` or `-m sonnet` when needed).
-3. When notified of completion, verify directly (`git diff --stat`, run tests yourself) rather than
-   trusting the report alone.
-4. Send fixes to the same session with `ccw resume <id> "test X failed because ...; fix it"`.
+1. **Avoid pre-reading files just to write a brief.** Give a compact contract with:
+   - **Goal** (one sentence + why if it affects design),
+   - **Anchors** (1–3 starting directories, file paths, symbols, or grep strings—let Haiku read them),
+   - **Scope fence & non-goals** (what to touch, what not to touch, exploration budget ~10 reads/greps before first edit),
+   - **Acceptance criteria** (observable check or exact test command; pass it via `--verify "<cmd>"` whenever a deterministic check exists).
+   For unfamiliar areas where even anchors are unknown, run a fast read-only `ccw run --mode chat -n explore` first instead of reading many files in Antigravity.
+2. Launch `ccw run -n <task> --verify "<test cmd>" "..."` in the background (`BypassSandbox: true`, `WaitMsBeforeAsync: 500`) — defaults to `haiku`, `effort=high` (pass `-e xhigh` or `-m sonnet` when needed).
+3. **Trust deterministic verification to save orchestrator turns:**
+   - In `work` mode, `ccw` automatically snapshots the git baseline, prints `[ccw] diff:` (files touched *this turn* + untracked files), runs `--verify` independently, and prints `[ccw] verdict: ACCEPT | REVIEW | RESUME`.
+   - When `verify: PASS` and `verdict: ACCEPT` and the `[ccw] diff:` file list matches the intended scope, **do not burn extra Antigravity turns re-running tests or reading the full diff**—accept and report directly.
+   - Inspect `result.md`, `verify.log`, or `git diff` only when `verdict` is `REVIEW`/`RESUME`, stdout was truncated and details are needed, or no `--verify` command was run.
+4. Send fixes to the same session with `ccw resume <id> "verify failed: ...; fix it"` (the stored `--verify` command re-runs automatically unless `--no-verify` is passed).
 
 ## Troubleshooting
 
