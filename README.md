@@ -129,6 +129,26 @@ Completion header and stdout capping:
 - In `work` mode, `ccw` snapshots the git working tree before the run (tracking pre-existing dirty files and new untracked files) and prints `[ccw] diff:` (before running `--verify`), `[ccw] verify:` (`PASS` / `FAIL` / `TIMEOUT`, saving full output to `verify.log` and printing the ANSI-stripped tail on failure), and `[ccw] verdict:` (`ACCEPT` / `REVIEW` / `RESUME`).
 - Full worker reports are always written to `~/.local/state/ccw/<id>/result.md`. Stdout output is capped at `4000` chars by default (section-aware truncation for structured worker reports, head+tail fallback otherwise) to prevent orchestrator context bloat; override with `--full` or `CCW_STDOUT_MAX=0` (or read `result.md` / run `ccw result <id>`).
 
+Example output:
+
+```text
+[ccw] id=auth-fix-3c4d model=haiku effort=high mode=work status=done time=0m42s turns=6
+[ccw] quota: 5h 18% / 7d 26% (subscription, overage=false) · ref≈$0.038
+[ccw]   claude-haiku-4-5: in 14 / cache_read 41k / cache_create 12k / out 2k
+[ccw] diff: 2 files (+34/-9)
+[ccw]   M  src/auth.py (+22/-9)
+[ccw]   M  tests/test_auth.py (+12/-0)
+[ccw] verify: PASS (1.3s) · pytest tests/test_auth.py -q
+[ccw] verdict: ACCEPT
+[ccw] follow up: ccw resume auth-fix-3c4d "..."
+[ccw] report file: ~/.local/state/ccw/auth-fix-3c4d/result.md
+--- result ---
+- STATUS: DONE
+- SUMMARY: Fixed token expiry boundary check and added regression tests.
+- FILES: src/auth.py (handle clock skew), tests/test_auth.py (+2 edge-case tests)
+- VERIFIED: pytest tests/test_auth.py -q -> 14 passed
+```
+
 Exit codes:
 
 - `0`: worker completed (`status=done`; `--verify` result is reported in the header so background orchestration flows still complete cleanly). Header reports 5h/7d subscription window utilization, `overage`
@@ -137,14 +157,22 @@ Exit codes:
 - `2`: authentication failure (`status=auth`) — run `claude auth login`, then `ccw resume <id>`.
 - `3`: subscription usage limit (`status=quota`) — prints reset time, then `ccw resume <id>` later.
 
+## Testing
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
 ## Layout
 
 ```text
-bin/ccw               CLI (Python, stdlib only): sessions, bwrap/direct launch, stream-json parser
+bin/ccw               CLI (Python, stdlib only): sessions, bwrap/direct launch, stream-json parser, --verify, diff/verdict
 skill/ccw/SKILL.md    Antigravity skill: when/how the orchestrator delegates via ccw
-rules/ccw.md          Antigravity always-on rule: auto-delegate high-I/O coding/test/debugging loops to ccw
+rules/ccw.md          Antigravity always-on rule: auto-delegate high-I/O coding/exploration/debugging loops to ccw
+tests/test_ccw.py     Offline unit tests (stdlib unittest; no Claude API/CLI calls)
 install.sh            Shared installer (auto-detects Linux PC vs Termux; supports --pc / --termux / --no-rule)
 install-pc.sh         Linux PC installer (requires working bwrap namespaces)
 install-termux.sh     Termux installer (direct fallback, Termux shebang wrapper)
 uninstall.sh          Removes installed links/wrapper (--purge also clears ~/.local/state/ccw)
+LICENSE               MIT License
 ```
