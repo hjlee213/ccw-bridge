@@ -90,7 +90,7 @@ Requirements: Claude Code CLI (`claude` logged in with `claude auth login`), `bu
 with unprivileged user namespaces, and Python 3.8+.
 
 ```bash
-git clone <this repo> ~/projects/ccw-bridge && cd ~/projects/ccw-bridge
+git clone https://github.com/hjlee213/ccw-bridge.git ~/projects/ccw-bridge && cd ~/projects/ccw-bridge
 ./install-pc.sh   # or ./install.sh
 ```
 
@@ -100,7 +100,7 @@ Requirements: Claude Code CLI (`claude` logged in with `claude auth login`) and 
 `bwrap` is not required; `ccw` automatically uses direct subprocess fallback.
 
 ```bash
-git clone <this repo> ~/Project/ccw-bridge && cd ~/Project/ccw-bridge
+git clone https://github.com/hjlee213/ccw-bridge.git ~/Project/ccw-bridge && cd ~/Project/ccw-bridge
 ./install-termux.sh   # or bash install.sh
 ```
 
